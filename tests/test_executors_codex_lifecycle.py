@@ -61,9 +61,14 @@ for line in sys.stdin:
   assert 'image_url' in instructions and 'output_hint' in instructions
   assert 'do not read result.content' in instructions
   assert ('transparent_background=true' in p.get('developerInstructions','')) is INVOKE_TRANSPARENT
-  assert ('referenced_image_paths set to' in p.get('developerInstructions','')) is HAS_REFERENCE
-  assert REF_NAME in p.get('developerInstructions','') if HAS_REFERENCE else True
-  assert ('Do not use num_last_images_to_include' in p.get('developerInstructions','')) is HAS_REFERENCE
+  if EXPECTED_REFERENCES:
+   reference_count=len(EXPECTED_REFERENCES)
+   assert f'num_last_images_to_include={reference_count}' in instructions
+   assert 'omit referenced_image_paths' in instructions
+   for ref in EXPECTED_REFERENCES:
+    assert pathlib.Path(ref).name.casefold() not in instructions
+  else:
+   assert 'num_last_images_to_include=' not in instructions
   emit({'id':r['id'],'result':{'thread':{'id':'thread-fixture'}}})
  elif stage==3:
   assert method=='turn/start' and p['threadId']=='thread-fixture'
@@ -71,6 +76,7 @@ for line in sys.stdin:
   assert p.get('serviceTier','')==EXPECTED_SERVICE_TIER
   assert ('serviceTier' in p) is bool(EXPECTED_SERVICE_TIER)
   assert p['input'][0]['text']=='原始完整 prompt'
+  assert p['input'][1:]==[{'type':'localImage','path':ref,'detail':'original'} for ref in EXPECTED_REFERENCES]
   assert not {'quality','output_format','input_fidelity'} & p.keys()
   assert p['sandboxPolicy']['networkAccess'] is False
   assert p['sandboxPolicy']['writableRoots']==[str(pathlib.Path.cwd())]
@@ -94,14 +100,20 @@ for line in sys.stdin:
    emit({'method':'turn/completed','params':{'threadId':'thread-fixture','turn':{'id':'turn-fixture','status':'completed','items':[item]}}})
  else: raise AssertionError('duplicate operation')
  stage+=1
-'''.replace('OUTPUT_DELTA_COUNT', str(output_delta_count)).replace('COMPLETED_ITEM_COUNT', str(completed_item_count)).replace('IMAGE_EVENT_TYPE', repr(image_event)).replace('IMAGE_ITEM_ID', repr(image_item_id)).replace('if IMAGE:', 'if ' + repr(image) + ':').replace('IMAGE_UNDER_CODEX_HOME', repr(generated_under_codex_home)).replace('OMIT_TURN_COMPLETED', repr(omit_turn_completed)).replace('base64.b64decode(PNG)', 'base64.b64decode(' + repr(base64.b64encode(original_bytes).decode()) + ')').replace('INVOKE_TRANSPARENT', repr(transparent and cli_version == 'codex-cli 0.163.0')).replace('HAS_REFERENCE', repr(reference)).replace('REF_NAME', repr('reference.png' if reference else '')).replace('EXPECTED_CODEX_HOME', repr(str(expected_codex_home))), encoding='utf-8')
+'''.replace('OUTPUT_DELTA_COUNT', str(output_delta_count)).replace('COMPLETED_ITEM_COUNT', str(completed_item_count)).replace('IMAGE_EVENT_TYPE', repr(image_event)).replace('IMAGE_ITEM_ID', repr(image_item_id)).replace('if IMAGE:', 'if ' + repr(image) + ':').replace('IMAGE_UNDER_CODEX_HOME', repr(generated_under_codex_home)).replace('OMIT_TURN_COMPLETED', repr(omit_turn_completed)).replace('base64.b64decode(PNG)', 'base64.b64decode(' + repr(base64.b64encode(original_bytes).decode()) + ')').replace('INVOKE_TRANSPARENT', repr(transparent and cli_version == 'codex-cli 0.163.0')).replace('EXPECTED_CODEX_HOME', repr(str(expected_codex_home))), encoding='utf-8')
             script.write_text(script.read_text(encoding='utf-8').replace('EXPECTED_EFFORT', repr(reasoning_effort or 'medium')), encoding='utf-8')
             script.write_text(script.read_text(encoding='utf-8').replace('EXPECTED_SERVICE_TIER', repr(service_tier)), encoding='utf-8')
-            reference_path = root / 'reference.png'
-            references = ()
+            reference_paths = []
             if reference:
-                reference_path.write_bytes(fixture_png())
-                references = ({'path': str(reference_path)},)
+                reference_dir = root / 'node state' / 'attempts' / 'task' / 'attempt'
+                reference_dir.mkdir(parents=True)
+                for index in range(int(reference)):
+                    reference_path = reference_dir / f'input-{index:02d}.original'
+                    reference_path.write_bytes(fixture_png())
+                    reference_paths.append(str(reference_path.resolve()))
+            references = tuple({'path': path} for path in reference_paths)
+            script.write_text(script.read_text(encoding='utf-8').replace(
+                'EXPECTED_REFERENCES', repr(reference_paths)), encoding='utf-8')
             if terminal_failure:
                 script.write_text(script.read_text(encoding='utf-8').replace("'status':'completed','items':[item]", "'status':'failed','items':[item],'error':{'codexErrorInfo':'usageLimitExceeded'}"), encoding='utf-8')
             parameters = {'codex_adapter': 'codex_cli_imagegen_v1'}
@@ -472,8 +484,8 @@ for line in sys.stdin:
         self.run_fixture(True, transparent=True, cli_version='codex-cli 0.157.1')
         self.run_fixture(True, transparent=True, cli_version='codex-cli 0.163.0')
 
-    def test_explicit_reference_paths_map_to_codex_native_arguments(self):
-        self.run_fixture(True, reference=True)
+    def test_original_reference_attachments_keep_order_without_model_path_arguments(self):
+        self.run_fixture(True, reference=2)
 
     def test_completed_original_recovers_missing_manifest_without_execution(self):
         self.run_fixture(True, requested_format='jpeg', actual_format='jpeg', recover=True)

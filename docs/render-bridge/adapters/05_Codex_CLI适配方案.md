@@ -48,8 +48,7 @@ schema/实现，不把 OpenAI Images API 的字段误当作 Codex CLI 的直接�
 
 - 原生参数：`prompt`、`transparent_background`（0.163.0 新增，默认 `false`）、
   `referenced_image_paths`（最多 5 个绝对路径）、
-  `num_last_images_to_include`（1–5）。两种参考图模式不能同时使用；Alchemy
-  适配固定使用显式路径，不依赖易变化的“最近图片”窗口。
+  `num_last_images_to_include`（1–5）。两种参考图模式不能同时使用。
 - 两版本工具内部固定 `model=gpt-image-2`、`quality=auto`、`size=auto`，
   数量字段实际为 `n: None`（不显式传值），不是结构化 `n=1`。单张指令、
   每任务单产物验收是 Bridge 的策略；0.163.0 背景由
@@ -69,9 +68,11 @@ count 仍拆成每个 Bridge task 单张。这是回到默认设置，不保证�
 视觉质量、尺寸或比例；0.157.1 的 auto 也不保证透明输出。透明意图在 0.163.0 指令为
 `transparent_background=true`；0.157.1 则归到 CLI 默认 `auto`。当前 app-server
 接口由 Codex 根据执行器的开发指令生成 imagegen 工具调用，Bridge 无法直接注入
-函数调用 JSON；透明选项与参考路径是明确指令，非 Bridge 自己构造的原生调用。
-执行器把最多五张已哈希校验的本地参考路径作为 `localImage` 输入，并指示 Codex
-显式使用 `referenced_image_paths`，不依赖最近图片窗口。
+函数调用 JSON。执行器按请求顺序把最多五张本地参考图作为 `localImage` 输入，
+设置 `detail=original`，并指示 Codex 用 `num_last_images_to_include` 选择同样数量的附件。
+每次执行新建线程且只有一个回合，首个工具调用前只有该任务的参考图。
+此前把绝对路径写进指令供模型转录，曾在 Windows 上漏掉目录段，导致工具无法读取参考图。
+路径现在由程序直接提交给 app-server。模型调用生图工具时只填参考图数量。
 实际探测到的 CLI 版本和透明字段的请求归一映射保存在本地
 `codex-completion.json`/执行器结果中；Agent 上传收据只证明原图字节，不把这类参数
 执行细节投影为云端能力证明。

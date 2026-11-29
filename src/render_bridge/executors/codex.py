@@ -907,9 +907,12 @@ class CodexExecutor:
         if native_options['transparent_background']:
             instructions += ' Invoke the image generation tool with transparent_background=true and preserve alpha transparency.'
         if adapted and request.references:
-            reference_paths = [str(Path(ref['path']).resolve()) for ref in request.references]
-            instructions += (' Invoke the image generation tool with referenced_image_paths set to '
-                + json.dumps(reference_paths, ensure_ascii=False) + '. Do not use num_last_images_to_include.')
+            # This is the first and only turn of a new thread, with only the
+            # task's ordered attachments. Let Codex resolve them without
+            # asking the model to transcribe local filesystem paths.
+            instructions += (f' Use num_last_images_to_include={len(request.references)} for this turn\'s'
+                             ' attached originals. Omit referenced_image_paths. Do not open or reattach'
+                             ' images with any other tool before generating.')
         inputs = [{'type': 'text', 'text': request.prompt}]
         if not adapted and request.parameters:
             inputs.append({'type': 'text', 'text': (
@@ -921,7 +924,10 @@ class CodexExecutor:
             path = Path(ref['path'])
             if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_ARTIFACT_BYTES:
                 raise ValueError('Reference original unavailable')
-            inputs.append({'type': 'localImage', 'path': str(path.resolve())})
+            input_image = {'type': 'localImage', 'path': str(path.resolve())}
+            if adapted:
+                input_image['detail'] = 'original'
+            inputs.append(input_image)
         if not files.begin():
             return ExecutionResult('execution_unknown', 'codex_prior_start_requires_reconciliation')
         cwd = str(files.path.resolve())

@@ -68,7 +68,7 @@ class ExecutionProfile:
                     '0.163.0': 'native_tool_argument',
                     '0.157.1': 'codex_cli_default_auto',
                 },
-                'references': 'explicit_referenced_image_paths_max_5',
+                'references': 'original_turn_attachments_max_5',
             } if self.id == 'codex-image' else {}),
         }
 
