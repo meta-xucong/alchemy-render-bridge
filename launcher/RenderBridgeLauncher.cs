@@ -4,6 +4,8 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -1038,9 +1040,29 @@ internal sealed class RenderBridgeLauncher : Form
         Close();
     }
 
-    [STAThread]
-    private static void Main()
+    private static string ExitEventName()
     {
+        using (var sha = SHA256.Create())
+        {
+            string path = Path.GetFullPath(AppDomain.CurrentDomain.BaseDirectory).TrimEnd('\\').ToUpperInvariant();
+            string suffix = BitConverter.ToString(sha.ComputeHash(Encoding.Unicode.GetBytes(path))).Replace("-", "");
+            return InstanceName + ".Exit." + suffix;
+        }
+    }
+
+    [STAThread]
+    private static void Main(string[] args)
+    {
+        if (args.Length == 1 && args[0] == "--exit")
+        {
+            try
+            {
+                using (var exitRequest = EventWaitHandle.OpenExisting(ExitEventName()))
+                    Environment.ExitCode = exitRequest.Set() ? 0 : 1;
+            }
+            catch (WaitHandleCannotBeOpenedException) { Environment.ExitCode = 2; }
+            return;
+        }
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         try
@@ -1064,6 +1086,7 @@ internal sealed class RenderBridgeLauncher : Form
                         return;
                     }
 
+                    using (var exitRequest = new EventWaitHandle(false, EventResetMode.AutoReset, ExitEventName()))
                     using (RenderBridgeLauncher form = new RenderBridgeLauncher())
                     {
                         // Create the handle before another launch can request activation.
@@ -1077,8 +1100,14 @@ internal sealed class RenderBridgeLauncher : Form
                                 }
                                 catch (InvalidOperationException) { } // The form is closing.
                             }, null, Timeout.Infinite, false);
+                        RegisteredWaitHandle requestExit = ThreadPool.RegisterWaitForSingleObject(
+                            exitRequest, delegate
+                            {
+                                try { form.BeginInvoke((Action)form.ExitApplication); }
+                                catch (InvalidOperationException) { }
+                            }, null, Timeout.Infinite, false);
                         try { Application.Run(form); }
-                        finally { activation.Unregister(null); }
+                        finally { requestExit.Unregister(null); activation.Unregister(null); }
                     }
                 }
             }
