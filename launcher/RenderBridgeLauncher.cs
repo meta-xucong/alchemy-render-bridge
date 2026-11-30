@@ -23,6 +23,8 @@ internal sealed class RenderBridgeLauncher : Form
     private string dashboardStyles = "";
     private bool? alchemyStatusListening;
     private bool showingStatusUnavailable;
+    private readonly Button codexAccountButton;
+    private bool codexLoginPending;
 #else
     private const string InstanceName = @"Local\AlchemyRenderBridge.Manager";
     private const string LocalStatusPageUrl = "http://127.0.0.1:8766/";
@@ -181,6 +183,14 @@ internal sealed class RenderBridgeLauncher : Form
 #endif
         toolbar.Controls.Add(startNodeAgentButton);
 
+#if TAKEOVER_V11
+        codexAccountButton = CreateToolbarButton();
+        codexAccountButton.Size = new Size(148, 36);
+        codexAccountButton.Click += async delegate { await SignInToCodexAsync(); };
+        toolbar.Controls.Add(codexAccountButton);
+        RefreshCodexAccountStatus();
+#endif
+
         pageStatus = new Label();
         pageStatus.Dock = DockStyle.Bottom;
         pageStatus.Height = 27;
@@ -244,6 +254,7 @@ internal sealed class RenderBridgeLauncher : Form
             bool listening = IsLocalStatusPageListening();
             SetNodeStartedState(listening);
 #if TAKEOVER_V11
+            RefreshCodexAccountStatus();
             if (pageInitialized && !showingProviderStatsPage && alchemyStatusListening != listening)
                 OpenAlchemyStatusPage(listening);
             if (!nodeStartPending && DateTime.UtcNow >= nextWorkerCheck)
@@ -352,7 +363,53 @@ internal sealed class RenderBridgeLauncher : Form
         refreshButton.Location = new Point(right - refreshButton.Width, top);
         right = refreshButton.Left - gap;
         startNodeAgentButton.Location = new Point(right - startNodeAgentButton.Width, top);
+#if TAKEOVER_V11
+        codexAccountButton.Location = new Point(startNodeAgentButton.Left - gap - codexAccountButton.Width, top);
+#endif
     }
+
+#if TAKEOVER_V11
+    private void RefreshCodexAccountStatus()
+    {
+        string status = takeover.ReadCodexAccountStatus();
+        bool ready = status == "ready";
+        codexAccountButton.Visible = !takeover.Simulation;
+        codexAccountButton.Text = codexLoginPending ? "Codex 登录中…" :
+            ready ? "Codex 已就绪" :
+            status == "login_required" ? "登录 Codex" :
+            status == "usage_unavailable" ? "Codex 使用受限" :
+            status == "unverified" ? "重新登录 Codex" : "检查 Codex…";
+        codexAccountButton.Enabled = !exiting && !codexLoginPending &&
+            (status == "login_required" || status == "unverified");
+        GlassTheme.ConfigureButton(codexAccountButton, ready ? GlassButtonStyle.Ready : GlassButtonStyle.Secondary);
+    }
+
+    private async Task SignInToCodexAsync()
+    {
+        if (exiting || codexLoginPending) return;
+        codexLoginPending = true;
+        RefreshCodexAccountStatus();
+        try
+        {
+            using (var process = takeover.StartCodexLogin())
+            {
+                pageStatus.Text = "请在浏览器完成 Codex 登录，检查通过后会自动恢复接单。";
+                await Task.Run(() => process.WaitForExit());
+                if (!exiting && process.ExitCode != 0)
+                    pageStatus.Text = "Codex 登录未完成，可再次尝试。";
+            }
+        }
+        catch (Exception)
+        {
+            if (!exiting) pageStatus.Text = "无法打开 Codex 登录，请检查配置的 CLI 是否可用。";
+        }
+        finally
+        {
+            codexLoginPending = false;
+            if (!exiting) RefreshCodexAccountStatus();
+        }
+    }
+#endif
 
     private void RefreshNodeButtonState()
     {

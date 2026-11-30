@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import importlib
 import importlib.util
 import os
+from pathlib import Path
 import sys
 import time
 from types import SimpleNamespace
@@ -103,6 +104,11 @@ def main():
         def next_while_open(self):
             if closing():
                 raise KeyboardInterrupt
+            gate = getattr(self, 'managed_account_gate', None)
+            if gate is not None and not gate.can_poll():
+                return None
+            if closing():
+                raise KeyboardInterrupt
             offer = next_task(self)
             if closing():
                 raise KeyboardInterrupt
@@ -113,11 +119,28 @@ def main():
         node_type = module.NodeAgent
 
         class ManagedNode(node_type):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                if self.registry.get('codex-image') is None:
+                    return
+                from managed_account import ManagedAccountGate
+                from render_bridge.agent.health import ProfileHealthReporter
+                if self.health_reporter is None:
+                    self.health_reporter = ProfileHealthReporter(self.journal, self.registry)
+                kind = 'pool' if module_name == 'render_bridge.agent.pool_node' else 'pull'
+                path = Path(__file__).with_name('codex-account-' + kind + '.json')
+                self.client.managed_account_gate = ManagedAccountGate(self.health_reporter, path, int(owner))
+
             def heartbeat(self):
                 if not self._worker_running and closing():
                     # Publish the final state without starting a new Codex health probe.
                     self.health_reporter = None
-                return super().heartbeat()
+                    return super().heartbeat()
+                connected = super().heartbeat()
+                gate = getattr(self.client, 'managed_account_gate', None)
+                if gate is not None:
+                    gate.observe_heartbeat(connected)
+                return connected
 
         module.NodeAgent = ManagedNode
         # Existing run loops close their own HTTP clients and status server.

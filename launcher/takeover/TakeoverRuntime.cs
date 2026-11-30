@@ -161,6 +161,48 @@ internal sealed class TakeoverRuntime : IDisposable
     internal bool Simulation { get { return profile.Mode == "simulation"; } }
     internal int ProviderViewerPort { get { return profile.ProviderViewerPort == 0 ? 8767 : profile.ProviderViewerPort; } }
 
+    internal string ReadCodexAccountStatus()
+    {
+        if (Simulation) return "simulation";
+        var values = new List<string>();
+        int owner;
+        using (var process = Process.GetCurrentProcess()) owner = process.Id;
+        foreach (var route in profile.Routes)
+        {
+            var file = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "codex-account-" + route.Kind + ".json");
+            try
+            {
+                if (DateTime.UtcNow - File.GetLastWriteTimeUtc(file) > TimeSpan.FromSeconds(65))
+                    continue;
+                var data = RouteProfile.ReadJson(file);
+                if (Object.Equals(Count(data, "owner"), owner))
+                    values.Add(StringValue(data, "status"));
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (InvalidDataException) { }
+            catch (ArgumentException) { }
+        }
+        if (values.Contains("login_required")) return "login_required";
+        if (values.Contains("usage_unavailable")) return "usage_unavailable";
+        if (values.Contains("unverified")) return "unverified";
+        return values.Count == profile.Routes.Length && values.All(value => value == "ready") ? "ready" : "checking";
+    }
+
+    internal Process StartCodexLogin()
+    {
+        if (Simulation) throw new InvalidOperationException();
+        var config = RouteProfile.ReadJson(profile.Routes.Single(route => route.Kind == "pool").AgentConfig);
+        var executable = StringValue(Section(config, "codex"), "executable");
+        TakeoverProfile.RequireFullPath(executable);
+        if (!File.Exists(executable)) throw new FileNotFoundException();
+        var info = new ProcessStartInfo(executable, "login") {
+            UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = profile.CodexHome
+        };
+        info.EnvironmentVariables["CODEX_HOME"] = profile.CodexHome;
+        return Process.Start(info);
+    }
+
     internal async Task<RouteStatus> ReadStatusAsync(RouteProfile route)
     {
         var result = new RouteStatus { Name = route.Name, Workers = -1 };
