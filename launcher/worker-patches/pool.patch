@@ -1,0 +1,343 @@
+diff --git a/render_bridge/agent/client.py b/render_bridge/agent/client.py
+index 20360c0..9314bc3 100644
+--- a/render_bridge/agent/client.py
++++ b/render_bridge/agent/client.py
+@@ -15,10 +15,21 @@ class NodeHTTPError(RuntimeError):
+ 
+ 
+ def validated_url(url: str) -> str:
++    """Validate an HTTPS origin for clients that require a pathless URL."""
++    return _validated_url(url, allow_base_path=False)
++
++
++def validated_bridge_url(url: str) -> str:
++    """Validate a Bridge HTTPS URL, including a reverse-proxy base path."""
++    return _validated_url(url, allow_base_path=True)
++
++
++def _validated_url(url: str, *, allow_base_path: bool) -> str:
+     parsed = urlsplit(url)
+     if parsed.username or parsed.password or parsed.query or parsed.fragment:
+         raise ValueError('Endpoint must not contain credentials, query or fragment')
+-    if parsed.path not in ('', '/') or not parsed.hostname:
++    if (not parsed.hostname or
++            (not allow_base_path and parsed.path not in ('', '/'))):
+         raise ValueError('Endpoint must be an origin without a path')
+     if parsed.scheme == 'https':
+         return url.rstrip('/')
+@@ -38,10 +49,14 @@ class HttpNodeClient:
+         if not token or any(ord(c) < 33 or ord(c) > 126 for c in token):
+             raise ValueError('An explicit node token is required')
+         ca_bundle = os.environ.get('BRIDGE_CA_BUNDLE')
+-        self.http = httpx.Client(base_url=validated_url(url),
++        bridge_url = validated_bridge_url(url)
++        self._base_path = bool(urlsplit(bridge_url).path.strip('/'))
++        base_url = bridge_url.rstrip('/') + '/'
++        proxy = os.environ.get('BRIDGE_HTTP_PROXY')
++        self.http = httpx.Client(base_url=base_url,
+                                  headers={'Authorization': 'Bearer ' + token},
+                                  timeout=30, follow_redirects=False, trust_env=False,
+-                                 verify=ca_bundle or True,
++                                 verify=ca_bundle or True, proxy=proxy or None,
+                                  transport=transport)
+ 
+     @staticmethod
+@@ -49,7 +64,10 @@ class HttpNodeClient:
+         return quote(str(value), safe='')
+ 
+     def request(self, method, path, **kwargs):
+-        response = self.http.request(method, self.prefix + path, **kwargs)
++        request_path = self.prefix + path
++        if self._base_path:
++            request_path = request_path.lstrip('/')
++        response = self.http.request(method, request_path, **kwargs)
+         if not 200 <= response.status_code < 300:
+             try:
+                 code = response.json()['error']['code']
+diff --git a/render_bridge/agent/hatchet_sidecar.py b/render_bridge/agent/hatchet_sidecar.py
+index 7462756..2269ddf 100644
+--- a/render_bridge/agent/hatchet_sidecar.py
++++ b/render_bridge/agent/hatchet_sidecar.py
+@@ -16,7 +16,7 @@ import sys
+ import time
+ from urllib.parse import urlsplit
+ 
+-from .client import HttpNodeClient, validated_url
++from .client import HttpNodeClient, validated_bridge_url, validated_url
+ from .runner import NodeAgent
+ from .registry import ExecutorRegistry
+ 
+@@ -30,7 +30,7 @@ def task_name_for_bridge_url(url):
+     URL therefore identifies the execution ledger for this local runtime and
+     gives its dispatcher and worker the same isolated Hatchet task name.
+     """
+-    canonical = validated_url(url)
++    canonical = validated_bridge_url(url)
+     suffix = hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:12]
+     return f'{TASK_NAME}-{suffix}'
+ 
+diff --git a/render_bridge/agent/local_status.py b/render_bridge/agent/local_status.py
+index f1a44ae..a279b51 100644
+--- a/render_bridge/agent/local_status.py
++++ b/render_bridge/agent/local_status.py
+@@ -3,6 +3,8 @@ from __future__ import annotations
+ 
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ import json
++import os
++import re
+ import threading
+ from urllib.parse import urlsplit
+ 
+@@ -47,15 +49,63 @@ document.getElementById('refresh').addEventListener('click',refresh);refresh();s
+ </script></body></html>"""
+ 
+ 
++_PROVIDER_PAGE = """<!doctype html>
++<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
++<title>Sub2API 生图服务统计</title><style>
++:root{color-scheme:light;--ink:#17212b;--muted:#647386;--line:#dce4ec;--blue:#1959c7;--green:#16835d;--red:#c54343;--amber:#a66a09}
++*{box-sizing:border-box}body{font:15px/1.55 system-ui,"Segoe UI",sans-serif;max-width:1180px;margin:30px auto;padding:0 20px;color:var(--ink);background:#f4f7fa}
++header,.card{background:#fff;border:1px solid var(--line);border-radius:16px;padding:20px;margin:14px 0;box-shadow:0 5px 18px rgba(35,58,83,.045)}
++.top{display:flex;justify-content:space-between;align-items:flex-start;gap:18px;flex-wrap:wrap}h1{font-size:24px;line-height:1.25;margin:0 0 7px}.muted{color:var(--muted);font-size:13px}
++.badge{display:inline-flex;align-items:center;gap:7px;background:#edf4ff;color:#184d9c;border-radius:999px;padding:7px 11px;font-size:13px;font-weight:650}
++button{border:1px solid #cbd6e2;border-radius:9px;background:#fff;color:#34465a;padding:9px 14px;font:inherit;cursor:pointer}button:hover{background:#f5f8fc}
++.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-top:17px}.metric{background:#f8fafc;border:1px solid #e6ecf2;border-radius:12px;padding:15px 16px;min-height:102px}
++.metric span{display:block;color:var(--muted);font-size:13px}.metric strong{display:block;font-size:31px;line-height:1.3;margin-top:5px;font-variant-numeric:tabular-nums}.success strong{color:var(--green)}.failure strong{color:var(--red)}.active strong{color:var(--blue)}.pending strong{color:var(--amber)}
++h2{font-size:17px;margin:0 0 12px}.table-wrap{overflow:auto}table{width:100%;border-collapse:collapse;min-width:540px}th,td{text-align:left;padding:11px 10px;border-bottom:1px solid #e8edf2}th{color:var(--muted);font-size:12px;font-weight:650}td{font-size:14px}tbody tr:last-child td{border-bottom:0}.empty{padding:20px 8px;color:var(--muted);text-align:center}
++.note{margin-top:12px;padding:11px 13px;background:#f6f8fb;border-radius:10px;color:var(--muted);font-size:12px}.status{min-height:22px;margin-top:9px;color:var(--muted);font-size:12px}
++@media(max-width:600px){body{margin:12px auto;padding:0 10px}header,.card{padding:15px}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.metric{min-height:88px;padding:12px}.metric strong{font-size:27px}}
++</style></head><body>
++<header><div class="top"><div><div class="badge">404token · OpenAI Images Provider</div><h1 style="margin-top:12px">生图服务统计</h1>
++<div id="scope" class="muted">正在读取统计范围…</div></div><button id="refresh" type="button">立即刷新</button></div>
++<div id="status" class="status">正在连接 RenderBridge…</div></header>
++<section class="card"><h2>累计服务</h2><div class="metrics">
++<div class="metric"><span>总生图请求</span><strong id="total">—</strong></div>
++<div class="metric success"><span>已成功交付</span><strong id="success">—</strong></div>
++<div class="metric failure"><span>已确认失败</span><strong id="failed">—</strong></div>
++<div class="metric active"><span>当前任务</span><strong id="active">—</strong></div>
++<div class="metric pending"><span>待交付确认</span><strong id="delivery">—</strong></div>
++<div class="metric pending"><span>待对账 / 待人工处理</span><strong id="unknown">—</strong></div>
++</div><div id="since" class="note">统计开始时间：读取中</div></section>
++<section class="card"><h2>最近请求</h2><div class="table-wrap"><table><thead><tr><th>提交时间</th><th>状态</th><th>交付回执</th><th>执行配置</th></tr></thead><tbody id="recent"></tbody></table></div></section>
++<div class="note">统计范围：已进入 RenderBridge 的该 Provider 单图任务。成功以 Facade 回执 accepted 确认为准；Sub2API 鉴权失败、参数拒绝等未创建 Bridge 任务的请求不计入。未知和待交付任务不会记作成功或失败。</div>
++<script>
++const labels={queued:'排队中',running:'执行中',uploading:'提交图片',cancel_requested:'取消处理中',artifacts_ready:'图片已生成',failed:'失败',expired:'超时',canceled:'已取消',execution_unknown:'结果未知',awaiting_user:'等待人工处理'};
++const deliveryLabels={accepted:'已交付',rejected:'交付拒绝',pending:'待确认'};
++const value=(id,n)=>{document.getElementById(id).textContent=String(n??0)};
++function stamp(s){if(!s)return '—';const d=new Date(s);return Number.isNaN(d.valueOf())?'—':d.toLocaleString()}
++function render(data){const m=data.metrics||{};document.getElementById('scope').textContent='统计来源：RenderBridge · Provider binding '+(data.binding_id||'未知');
++value('total',m.total_requests);value('success',m.delivered);value('failed',m.failed);value('active',m.in_progress);value('delivery',m.waiting_delivery);value('unknown',m.needs_reconciliation);
++document.getElementById('since').textContent='统计开始时间：'+stamp(data.tracking_since)+' · 排队中 '+(m.queued||0)+' · 已撤销 '+(m.canceled||0);
++const body=document.getElementById('recent');body.replaceChildren();for(const item of data.recent_requests||[]){const row=document.createElement('tr');for(const text of [stamp(item.created_at),labels[item.state]||item.state||'未知',deliveryLabels[item.delivery_ack]||item.delivery_ack||'—',item.profile_id||'—']){const cell=document.createElement('td');cell.textContent=text;row.append(cell)}body.append(row)}
++if(!body.children.length){const row=document.createElement('tr'),cell=document.createElement('td');cell.colSpan=4;cell.className='empty';cell.textContent='尚无已进入 Bridge 的 Provider 生图任务';row.append(cell);body.append(row)}
++document.getElementById('status').textContent='最近更新：'+new Date().toLocaleTimeString()}
++let busy=false;async function refresh(){if(busy)return;busy=true;try{const r=await fetch('/api/provider-status',{cache:'no-store',credentials:'same-origin'});if(!r.ok)throw Error();render(await r.json())}catch{document.getElementById('status').textContent='统计暂不可用；请确认本机节点已启动并连接到 Bridge。'}finally{busy=false}}
++document.getElementById('refresh').addEventListener('click',refresh);refresh();setInterval(refresh,5000);
++</script></body></html>"""
++
++
+ class _LocalStatusServer(ThreadingHTTPServer):
+     daemon_threads = True
+     allow_reuse_address = False
+ 
+ 
+-def start_local_status_server(node_client, port=8766):
++def start_local_status_server(node_client, port=8766, provider_binding_id=None):
+     """Bind only to IPv4 loopback; a bind failure must not stop the node worker."""
+     if type(port) is not int or not 0 <= port <= 65535:
+         raise ValueError("Local status port must be between 0 and 65535")
++    binding_id = (provider_binding_id or os.environ.get(
++        "RENDERBRIDGE_SUB2API_BINDING_ID", "sub2api-codex-image-test")).strip()
++    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}", binding_id):
++        raise ValueError("Provider binding ID is invalid")
+ 
+     class Handler(BaseHTTPRequestHandler):
+         server_version = ""
+@@ -88,7 +138,10 @@ def start_local_status_server(node_client, port=8766):
+             if path.path in {"/", "/index.html"}:
+                 self._send(200, _PAGE.encode("utf-8"), "text/html; charset=utf-8")
+                 return
+-            if path.path != "/api/status":
++            if path.path in {"/provider", "/provider/"}:
++                self._send(200, _PROVIDER_PAGE.encode("utf-8"), "text/html; charset=utf-8")
++                return
++            if path.path not in {"/api/status", "/api/provider-status"}:
+                 self._send(404, b"Not found", "text/plain; charset=utf-8")
+                 return
+             origin = self.headers.get("Origin")
+@@ -97,7 +150,8 @@ def start_local_status_server(node_client, port=8766):
+                 self._send(403, b"Forbidden", "text/plain; charset=utf-8")
+                 return
+             try:
+-                value = node_client.status()
++                value = (node_client.provider_stats(binding_id)
++                         if path.path == "/api/provider-status" else node_client.status())
+                 body = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                 if len(body) > 65_536:
+                     raise ValueError("status too large")
+diff --git a/render_bridge/agent/pool_client.py b/render_bridge/agent/pool_client.py
+index c190606..5c0cc17 100644
+--- a/render_bridge/agent/pool_client.py
++++ b/render_bridge/agent/pool_client.py
+@@ -33,6 +33,11 @@ class PoolNodeHTTPClient(HttpNodeClient):
+         """Fetch the status projection scoped to this node bearer credential."""
+         return self.request("GET", "/status", timeout=5).json()
+ 
++    def provider_stats(self, binding_id):
++        """Fetch image-service counts for one fixed Bridge task binding."""
++        return self.request("GET", "/provider-stats?binding_id=" + self.key(binding_id),
++                            timeout=5).json()
++
+     def confirm_reward_claim(self, challenge):
+         """Forward a one-time account challenge through this node's bearer credential."""
+         return self.request("POST", "/reward-claims/confirm",
+diff --git a/render_bridge/executors/codex.py b/render_bridge/executors/codex.py
+index a2cd475..2101b5d 100644
+--- a/render_bridge/executors/codex.py
++++ b/render_bridge/executors/codex.py
+@@ -907,9 +907,12 @@ class CodexExecutor:
+         if native_options['transparent_background']:
+             instructions += ' Invoke the image generation tool with transparent_background=true and preserve alpha transparency.'
+         if adapted and request.references:
+-            reference_paths = [str(Path(ref['path']).resolve()) for ref in request.references]
+-            instructions += (' Invoke the image generation tool with referenced_image_paths set to '
+-                + json.dumps(reference_paths, ensure_ascii=False) + '. Do not use num_last_images_to_include.')
++            # This is the first and only turn of a new thread, with only the
++            # task's ordered attachments. Let Codex resolve them without
++            # asking the model to transcribe local filesystem paths.
++            instructions += (f' Use num_last_images_to_include={len(request.references)} for this turn\'s'
++                             ' attached originals. Omit referenced_image_paths. Do not open or reattach'
++                             ' images with any other tool before generating.')
+         inputs = [{'type': 'text', 'text': request.prompt}]
+         if not adapted and request.parameters:
+             inputs.append({'type': 'text', 'text': (
+@@ -921,7 +924,10 @@ class CodexExecutor:
+             path = Path(ref['path'])
+             if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_ARTIFACT_BYTES:
+                 raise ValueError('Reference original unavailable')
+-            inputs.append({'type': 'localImage', 'path': str(path.resolve())})
++            input_image = {'type': 'localImage', 'path': str(path.resolve())}
++            if adapted:
++                input_image['detail'] = 'original'
++            inputs.append(input_image)
+         if not files.begin():
+             return ExecutionResult('execution_unknown', 'codex_prior_start_requires_reconciliation')
+         cwd = str(files.path.resolve())
+diff --git a/render_bridge/profiles.py b/render_bridge/profiles.py
+index e2b0dcf..a9d5668 100644
+--- a/render_bridge/profiles.py
++++ b/render_bridge/profiles.py
+@@ -68,7 +68,7 @@ class ExecutionProfile:
+                     '0.163.0': 'native_tool_argument',
+                     '0.157.1': 'codex_cli_default_auto',
+                 },
+-                'references': 'explicit_referenced_image_paths_max_5',
++                'references': 'original_turn_attachments_max_5',
+             } if self.id == 'codex-image' else {}),
+         }
+ 
+diff --git a/render_bridge/shared_pool.py b/render_bridge/shared_pool.py
+index 6db1452..5286a7a 100644
+--- a/render_bridge/shared_pool.py
++++ b/render_bridge/shared_pool.py
+@@ -802,6 +802,78 @@ class SharedPoolMixin:
+                     "delivery_ack_at": _utc(r["delivery_ack_at"]) if r["delivery_ack_at"] is not None else None}
+                     for r in rows]}
+ 
++    def shared_node_provider_stats(self, identity, binding_id):
++        """Read provider-bound image tasks for this node's shared pool only."""
++        from .domain import _fail, _utc
++        if not isinstance(binding_id, str) or not 1 <= len(binding_id) <= 256:
++            _fail("invalid_filter")
++        with self._read_transaction() as con:
++            node = con.execute("SELECT 1 FROM shared_nodes WHERE pool_id=? AND node_id=? AND executor=?",
++                               (identity.pool_id, identity.node_id,
++                                identity.executor_instance)).fetchone()
++            if node is None:
++                _fail("node_not_registered", 404)
++            groups = con.execute("""SELECT t.state,
++                    COALESCE(json_extract(k.payload,'$.decision'),'pending') AS delivery_ack,
++                    COUNT(*) AS item_count, MIN(t.created) AS first_seen
++                FROM tasks t
++                JOIN shared_task_pools stp ON stp.task_id=t.id AND stp.pool_id=?
++                LEFT JOIN receipts r ON r.task_id=t.id
++                LEFT JOIN acknowledgements k ON k.receipt_id=r.id
++                WHERE json_extract(t.payload,'$.binding_id')=?
++                GROUP BY t.state, COALESCE(json_extract(k.payload,'$.decision'),'pending')""",
++                               (identity.pool_id, binding_id)).fetchall()
++            recent_rows = con.execute("""SELECT t.state,t.created,
++                    json_extract(t.payload,'$.execution_profile_id') AS profile_id,
++                    COALESCE(json_extract(k.payload,'$.decision'),'pending') AS delivery_ack
++                FROM tasks t
++                JOIN shared_task_pools stp ON stp.task_id=t.id AND stp.pool_id=?
++                LEFT JOIN receipts r ON r.task_id=t.id
++                LEFT JOIN acknowledgements k ON k.receipt_id=r.id
++                WHERE json_extract(t.payload,'$.binding_id')=?
++                ORDER BY t.created DESC,t.id DESC LIMIT 12""",
++                                   (identity.pool_id, binding_id)).fetchall()
++
++        metrics = {"total_requests": 0, "delivered": 0, "failed": 0,
++                   "in_progress": 0, "queued": 0, "waiting_delivery": 0,
++                   "needs_reconciliation": 0, "canceled": 0, "other": 0}
++        first_seen = None
++        for row in groups:
++            count = int(row["item_count"])
++            metrics["total_requests"] += count
++            if row["first_seen"] is not None:
++                first_seen = row["first_seen"] if first_seen is None else min(first_seen, row["first_seen"])
++            state, delivery_ack = row["state"], row["delivery_ack"]
++            if delivery_ack == "accepted":
++                metrics["delivered"] += count
++            elif delivery_ack == "rejected" or state in {"failed", "expired"}:
++                metrics["failed"] += count
++            elif state == "canceled":
++                metrics["canceled"] += count
++            elif state == "artifacts_ready":
++                metrics["waiting_delivery"] += count
++            elif state == "queued":
++                metrics["queued"] += count
++                metrics["in_progress"] += count
++            elif state in {"running", "uploading", "cancel_requested"}:
++                metrics["in_progress"] += count
++            elif state in {"execution_unknown", "awaiting_user"}:
++                metrics["needs_reconciliation"] += count
++            else:
++                metrics["other"] += count
++
++        return {
++            "binding_id": binding_id,
++            "tracking_since": _utc(first_seen) if first_seen is not None else None,
++            "metrics": metrics,
++            "recent_requests": [{
++                "state": row["state"],
++                "created_at": _utc(row["created"]),
++                "profile_id": row["profile_id"],
++                "delivery_ack": row["delivery_ack"],
++            } for row in recent_rows],
++        }
++
+     def shared_node_reward_metrics(self, limit=500):
+         from .domain import _utc
+         now = self.clock()
+diff --git a/render_bridge/shared_pool_api.py b/render_bridge/shared_pool_api.py
+index dc73055..b5fe6b1 100644
+--- a/render_bridge/shared_pool_api.py
++++ b/render_bridge/shared_pool_api.py
+@@ -382,6 +382,16 @@ def install_shared_pool_routes(app, store, control_token, call_store, *, max_jso
+             "Cache-Control": "no-store", "Vary": "Authorization",
+         })
+ 
++    @app.get(node_prefix + "/provider-stats")
++    async def node_provider_stats(
++        binding_id: Annotated[str, Query(min_length=1, max_length=256)],
++        identity: SharedNodeIdentity = Depends(node),
++    ):
++        value = await call_store(store.shared_node_provider_stats, identity, binding_id)
++        return JSONResponse(value, headers={
++            "Cache-Control": "no-store", "Vary": "Authorization",
++        })
++
+     @app.get(node_prefix + "/assignments/by-task/{task_id}")
+     async def assigned_task_by_id(task_id: str, identity: SharedNodeIdentity = Depends(node)):
+         return await call_store(store.get_assigned_task_for_task, identity, task_id)
