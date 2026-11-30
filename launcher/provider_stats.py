@@ -178,6 +178,14 @@ h1{font-size:24px;margin:1px 0 5px}h2{font-size:18px;margin:0 0 10px}h3{font-siz
 .status[data-state=stale],.status[data-state=unavailable]{color:var(--amber)}
 .refresh{border:1px solid var(--line);border-radius:8px;padding:6px 12px;background:#fff;color:var(--blue);
 font:inherit;cursor:pointer}.refresh[aria-busy=true]{opacity:.65}
+.header-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.node-binding-link{display:inline-flex;align-items:center;min-height:32px;padding:5px 11px;
+border:1px solid var(--line);border-radius:9px;background:rgb(255 255 255 / .7);color:var(--blue);
+font-size:13px;font-weight:650;line-height:1.35;text-decoration:none}
+.node-binding-link:hover{background:#fff;text-decoration:underline}
+.node-binding-link:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+.node-binding-link[data-state=bound]{color:var(--green);background:#e6f5ef;border-color:#b2d7c6}
+.node-binding-link:is([data-state=pending],[data-state=unavailable]){color:var(--amber)}
 .metrics{display:grid;gap:10px;grid-template-columns:repeat(4,minmax(0,1fr))}.totals{grid-template-columns:repeat(3,minmax(0,1fr))}
 .metric{background:#f7f9fc;border:1px solid #e5ebf1;border-radius:10px;padding:10px 13px;overflow-wrap:anywhere}
 .metric span,.metric small{display:block;color:var(--muted);font-size:13px}
@@ -206,13 +214,13 @@ meter::-webkit-meter-optimum-value{background:var(--blue)}
 </style></head><body>
 <header>
   <div class="top"><div><div class="source">404token · gpt-image-2</div><h1>Sub2API 生图服务统计</h1></div>
-    <button type="button" id="refresh" class="refresh">立即刷新</button></div>
+    <div class="header-actions"><!-- binding-entry -->
+      <button type="button" id="refresh" class="refresh">立即刷新</button></div></div>
   <div class="top"><div><span id="status" class="status" role="status">正在读取</span>
     <span class="muted"> · 最后成功刷新 <time id="last-success">—</time></span><span id="provider-worker" class="muted"> · Worker 状态待读取</span></div>
     <span id="binding" class="muted"></span></div>
 </header>
 <main>
-  <!-- binding-entry -->
   <section class="card" aria-labelledby="current-title">
     <div class="top"><h2 id="current-title">当前任务</h2><span id="current-summary" class="muted">待完成 —</span></div>
     <div class="metrics">
@@ -251,9 +259,12 @@ meter::-webkit-meter-optimum-value{background:var(--blue)}
 </main>
 <script src="/provider-stats.js" defer></script>
 </body></html>"""
-    address = "/binding/" if local_binding else _binding_page(binding_url)
-    entry = (f'<section class="card"><a class="refresh" href="{address}">绑定节点</a></section>'
-             if address else "")
+    address = _binding_page(binding_url)
+    if local_binding:
+        entry = ('<a id="node-binding-link" class="node-binding-link" href="/binding/" data-state="loading">'
+                 '<span id="node-binding-status" role="status">核验节点绑定…</span></a>')
+    else:
+        entry = f'<a class="node-binding-link" href="{address}">绑定节点</a>' if address else ""
     return page.replace("<!-- binding-entry -->", entry)
 
 
@@ -271,10 +282,13 @@ def start_provider_stats_server(client, port=8767, *, alchemy_state=None, bindin
     binding = None
     local_pool = None
     binding_error = "专用节点池尚未配置。"
+    missing_binding_status = "unconfigured"
     if alchemy_state is not None and binding_state is not None:
         from render_bridge.provider_binding_desktop import BindingUnavailable, DesktopProviderBinding
 
         endpoint, local = client.binding_settings()
+        if endpoint or local:
+            missing_binding_status = "unavailable"
         if local and not endpoint and not binding_simulation:
             from render_bridge.provider_binding_local import LOCAL_ORIGIN, LocalProviderBindingPool
 
@@ -366,6 +380,18 @@ def start_provider_stats_server(client, port=8767, *, alchemy_state=None, bindin
                 content_type = "text/javascript; charset=utf-8"
             elif path.path == "/api/provider-stats":
                 body = json.dumps(snapshots.read()).encode("utf-8")
+                content_type = "application/json; charset=utf-8"
+            elif has_binding_page and path.path == "/api/node-binding-status":
+                if self.headers.get("Sec-Fetch-Site") == "cross-site":
+                    self.send_error(403)
+                    return
+                state = missing_binding_status
+                if binding is not None:
+                    try:
+                        state = binding.status()
+                    except (BindingUnavailable, httpx.HTTPError, OSError, KeyError, TypeError, ValueError):
+                        state = "unavailable"
+                body = json.dumps({"state": state}).encode("utf-8")
                 content_type = "application/json; charset=utf-8"
             else:
                 self.send_error(404)

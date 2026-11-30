@@ -23,12 +23,16 @@ class BindingUnavailable(Exception):
     pass
 
 
-def _recovery_key(root):
-    root.mkdir(parents=True, exist_ok=True)
-    if os.name != "nt":
-        root.chmod(0o700)
-    path = root / "device.key"
-    if not path.exists() and not path.is_symlink():
+_RECOVERY_KEY_FILE = "device.key"
+
+
+def _recovery_key(root, *, create):
+    if create:
+        root.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            root.chmod(0o700)
+    path = root / _RECOVERY_KEY_FILE
+    if create and not path.exists() and not path.is_symlink():
         with NamedTemporaryFile(dir=root, delete=False) as staged:
             pending = Path(staged.name)
             try:
@@ -79,7 +83,7 @@ class DesktopProviderBinding:
             value["Authorization"] = "Bearer " + session.recovery_token
         return value
 
-    def _session(self, client):
+    def _session(self, client, *, save=True):
         parent = _load_enrollment(self.alchemy_state)
         token = parent["node_token"]
         if not re.fullmatch(r"brg_node_[A-Za-z0-9_-]{43}", token):
@@ -111,7 +115,7 @@ class DesktopProviderBinding:
                 raise BindingUnavailable("本机的专用节点凭据不可用。请核对原绑定。")
         else:
             child.recovery_token = "brg_node_" + base64.urlsafe_b64encode(
-                digest(_recovery_key(self.state_dir), b"renderbridge-provider-binding-v1\x00" + serialized, "sha256")
+                digest(_recovery_key(self.state_dir, create=save), b"renderbridge-provider-binding-v1\x00" + serialized, "sha256")
             ).decode("ascii").rstrip("=")
         enrollment = client.get(PAIR + "/binding/enrollment", headers=self._headers(child))
         if enrollment.status_code == 404 and enrollment.json().get("error", {}).get("code") == "node_enrollment_missing":
@@ -124,7 +128,8 @@ class DesktopProviderBinding:
             raise ValueError("Provider enrollment does not match this device")
         child.enrolled_pool, child.enrolled_token = registered["pool_id"], child.recovery_token
         child.linked = registered["enabled"] is True
-        self._save(child)
+        if save:
+            self._save(child)
         return child
 
     def _save(self, child):
@@ -139,6 +144,18 @@ class DesktopProviderBinding:
         if not child.linked:
             child.notice = notice
         return render_binding(child, True, "/binding/", "", "", back_to_stats=True)
+
+    def status(self):
+        """Show confirmed or pending enrollment without publishing local state."""
+        with self.lock:
+            files = (self.state_dir / name for name in ("shared-node.json", _RECOVERY_KEY_FILE))
+            if not any(path.exists() or path.is_symlink() for path in files):
+                return "unbound"
+            with self._client() as client:
+                child = self._session(client, save=False)
+        if child.linked:
+            return "bound"
+        return "pending" if child.enrolled_token else "unbound"
 
     def submit(self, body):
         fields = parse_qs(body.decode("ascii"), keep_blank_values=True, max_num_fields=4)

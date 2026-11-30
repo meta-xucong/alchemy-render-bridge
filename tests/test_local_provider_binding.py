@@ -43,6 +43,8 @@ def test_managed_local_pool_uses_proof_and_resumes_once(tmp_path):
             denied = client.post("/v1/images/generations", json={"prompt": "simulation"})
             assert denied.status_code == 403
         desktop = DesktopProviderBinding(LOCAL_ORIGIN, parent, child, transport=pool)
+        assert desktop.status() == "unbound"
+        assert not child.exists()
         page = desktop.page("")
         assert "账号 201" in page and 'name="code"' in page
         with sqlite3.connect(database / "pool.sqlite3") as db:
@@ -50,6 +52,7 @@ def test_managed_local_pool_uses_proof_and_resumes_once(tmp_path):
                           BEGIN SELECT RAISE(ABORT, 'simulated interruption'); END;""")
         fields = urlencode({"csrf": desktop.csrf, "code": code, "consent": "yes"}).encode()
         assert desktop.submit(fields) == "continue"
+        assert desktop.status() == "pending"
         assert "继续绑定" in desktop.page("")
     finally:
         pool.shutdown()
@@ -65,6 +68,7 @@ def test_managed_local_pool_uses_proof_and_resumes_once(tmp_path):
         csrf = re.search(r'name="csrf" value="([^"]+)"', page)[1]
         form = urlencode({"csrf": csrf}).encode()
         assert desktop.submit(form) == desktop.submit(form) == ""
+        assert desktop.status() == "bound"
         assert "已绑定" in desktop.page("")
         with sqlite3.connect(database / "pool.sqlite3") as db:
             assert db.execute("SELECT owner FROM provider_pool_bindings").fetchall() == [(201,)]

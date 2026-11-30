@@ -22,6 +22,13 @@ const statusLabels = {
     stale: "数据已过期",
     unavailable: "统计不可用，请检查本机配置和 404token Bridge 连接",
 };
+const bindingLabels = {
+    bound: "节点已绑定",
+    pending: "继续绑定",
+    unbound: "绑定节点",
+    unconfigured: "绑定未配置",
+    unavailable: "绑定状态待核验",
+};
 const shanghaiTime = new Intl.DateTimeFormat("zh-CN", {
     timeZone: "Asia/Shanghai", dateStyle: "short", timeStyle: "medium", hourCycle: "h23",
 });
@@ -30,6 +37,8 @@ let lastSuccess = null;
 let readStatus = "loading";
 let pending = false;
 let pollTimer;
+let bindingPending = false;
+let lastBindingState;
 
 function dateTime(value) {
     const timestamp = Date.parse(value);
@@ -183,8 +192,43 @@ async function refresh() {
     renderHistory();
 }
 
-element("refresh").addEventListener("click", refresh);
+async function refreshBinding() {
+    const link = element("node-binding-link");
+    if (!link || bindingPending) return;
+    bindingPending = true;
+    let state = "unavailable";
+    try {
+        const response = await fetch("/api/node-binding-status", {
+            cache: "no-store", signal: AbortSignal.timeout(12000),
+        });
+        if (response.ok) {
+            const result = await response.json();
+            if (Object.hasOwn(bindingLabels, result.state)) state = result.state;
+        }
+    } catch {
+        // A failed status read does not imply the node is unbound.
+    } finally {
+        bindingPending = false;
+    }
+    const label = state === "unavailable" && lastBindingState === "bound" ?
+        "已绑定 · 待核验" : bindingLabels[state];
+    if (state !== "unavailable") lastBindingState = state;
+    const status = element("node-binding-status");
+    if (status.textContent !== label) status.textContent = label;
+    link.dataset.state = state;
+}
+
+function refreshAll() {
+    refreshBinding();
+    return refresh();
+}
+
+element("refresh").addEventListener("click", refreshAll);
 element("range").addEventListener("change", renderHistory);
-window.renderBridgeRefreshProviderStats = refresh;
+window.renderBridgeRefreshProviderStats = refreshAll;
 window.setInterval(renderStatus, 1000);
-refresh();
+if (element("node-binding-link")) {
+    window.setInterval(refreshBinding, 60000);
+    window.addEventListener("pageshow", event => { if (event.persisted) refreshBinding(); });
+}
+refreshAll();

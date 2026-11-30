@@ -64,6 +64,10 @@ def test_dashboard_only_links_to_opt_in_binding_origins():
     assert 'href="https://alchemy.aiself.vip/binding/"' in module.render_page("https://alchemy.aiself.vip/binding/")
     assert ">绑定节点</a>" not in module.render_page("http://127.0.0.1:3001/binding/?unexpected=1")
     assert 'href="http://127.0.0.1:3001/binding/"' in module.render_page("http://127.0.0.1:3001/binding/")
+    header, main = module.render_page(local_binding=True).split("</header>", 1)
+    assert 'id="node-binding-link"' in header
+    assert 'href="/binding/"' in header
+    assert 'id="node-binding-link"' not in main
 
 
 def setup(app_stack, tmp_path, alchemy_routes):
