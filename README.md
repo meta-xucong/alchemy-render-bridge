@@ -2,6 +2,8 @@
 
 An optional API-based bridge between Alchemy applications and local rendering tools.
 
+Windows desktop package: [build the manager and both workers, import existing bindings, and run the simulated acceptance test](launcher/README.md).
+
 Remote VPS-source adaptation: [bounded storage and HTTPS runbook](docs/implementation/REMOTE_SOURCE_READINESS.md). This is optional configuration; existing local defaults remain unchanged.
 
 VPS API-pull service lifecycle: [systemd deployment runbook](docs/implementation/VPS_API_PULL_DEPLOYMENT.md) and [`node_pull` runtime contract](docs/shared-contract/04_API_PULL_NODE_RUNTIME.md).

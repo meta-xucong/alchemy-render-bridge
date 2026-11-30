@@ -1,0 +1,206 @@
+/* These styles apply only to the two local pages embedded in RenderBridge. */
+:root[data-renderbridge] {
+    color-scheme: light;
+    --ink: #14273f;
+    --muted: #344d65;
+    --line: rgb(71 111 149 / .23);
+    --blue: #194e8b;
+    --green: #195a49;
+    --red: #9d3042;
+    --amber: #775315;
+    --glass: linear-gradient(135deg, rgb(249 253 255 / .48), rgb(221 239 251 / .26) 62%, rgb(229 247 250 / .35));
+    --field: linear-gradient(150deg, rgb(242 249 255 / .64), rgb(220 236 251 / .4));
+    background: linear-gradient(132deg, rgb(219 235 255 / .11), rgb(229 248 255 / .08)),
+                var(--rb-wallpaper, linear-gradient(transparent, transparent)) center 48% / cover no-repeat,
+                radial-gradient(ellipse at 9% 8%, #b9d5f7, transparent 62%),
+                radial-gradient(ellipse at 89% 27%, #aadbd7, transparent 60%),
+                #d7e5fb;
+    background-attachment: fixed;
+    min-height: 100%;
+    scrollbar-color: #a2b5cb transparent;
+}
+
+[data-renderbridge] body {
+    box-sizing: border-box;
+    width: 100%;
+    max-width: 1250px;
+    min-width: 0;
+    margin: 0 auto;
+    padding: 17px clamp(15px, 2.7vw, 33px) 25px;
+    background: transparent;
+    color: var(--ink);
+    font: 14px/1.5 "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+}
+
+[data-renderbridge] *, [data-renderbridge] *::before, [data-renderbridge] *::after {
+    box-sizing: border-box;
+}
+
+[data-renderbridge] header {
+    margin: 0 0 12px;
+    padding: 0 3px 1px;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+}
+
+[data-renderbridge] .card {
+    min-width: 0;
+    margin: 0 0 12px;
+    padding: 14px 17px;
+    border: 1px solid rgb(99 143 178 / .26);
+    border-top-color: rgb(255 255 255 / .88);
+    border-radius: 18px;
+    background: var(--glass);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / .47), inset 0 -1px 0 rgb(255 255 255 / .18),
+                0 2px 5px rgb(42 81 119 / .1), 0 12px 22px -12px rgb(54 86 125 / .28);
+    backdrop-filter: blur(6px) saturate(128%);
+}
+
+[data-renderbridge] h1 {
+    margin: 0;
+    font-size: 27px;
+    line-height: 1.24;
+    font-weight: 650;
+    letter-spacing: -.029em;
+}
+
+[data-renderbridge] h2 {
+    margin: 0 0 8px;
+    font-size: 16px;
+    font-weight: 650;
+    letter-spacing: -.01em;
+}
+
+[data-renderbridge] h3 { font-size: 14px; }
+[data-renderbridge] p { margin: 6px 0 0; }
+[data-renderbridge] .muted, [data-renderbridge] .note { color: var(--muted); font-size: 13px; }
+[data-renderbridge] header .row, [data-renderbridge] header .top { align-items: center; }
+[data-renderbridge] header > .row + p, [data-renderbridge] #refresh { display: none; }
+[data-renderbridge="alchemy"] .rb-node-side:has(#accountBinding) > p { display: none; }
+
+[data-renderbridge] .metrics {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 7px;
+}
+
+[data-renderbridge] .metrics.totals { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+[data-renderbridge="alchemy"] .metrics { grid-template-columns: repeat(7, minmax(0, 1fr)); }
+
+[data-renderbridge] .metric {
+    min-width: 0;
+    padding: 7px 9px;
+    border: 1px solid rgb(106 148 181 / .29);
+    border-top-color: rgb(255 255 255 / .7);
+    border-radius: 11px;
+    background: var(--field);
+    color: var(--muted);
+    font-size: 13px;
+    overflow-wrap: anywhere;
+}
+
+[data-renderbridge] .metric span, [data-renderbridge] .metric small { font-size: 13px; }
+[data-renderbridge] .metric strong { color: var(--ink); font-size: 24px; font-weight: 650; line-height: 1.16; }
+[data-renderbridge] .success strong, [data-renderbridge] #success { color: var(--green); }
+[data-renderbridge] .failure strong, [data-renderbridge] #failed { color: var(--red); }
+[data-renderbridge] .active strong, [data-renderbridge] #progress { color: var(--blue); }
+[data-renderbridge] .pending strong, [data-renderbridge] #waiting, [data-renderbridge] #unknown { color: var(--amber); }
+
+[data-renderbridge] .rb-overview {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 28%);
+    align-items: stretch;
+    gap: 12px;
+    margin-bottom: 12px;
+}
+
+[data-renderbridge] .rb-overview > .card {
+    margin: 0;
+}
+
+[data-renderbridge] .rb-node-side {
+    display: flex;
+    flex-direction: column;
+    background: linear-gradient(128deg, rgb(239 253 255 / .47), rgb(212 245 244 / .26));
+}
+[data-renderbridge] #accountBinding { margin-top: 5px; font-size: 16px; font-weight: 650; overflow-wrap: anywhere; }
+[data-renderbridge] .rb-codex-status { margin-top: 9px; padding-top: 8px; border-top: 1px solid var(--line); }
+[data-renderbridge] .rb-codex-status h3 { margin: 0 0 3px; }
+[data-renderbridge] #codexHealth { font-weight: 600; overflow-wrap: anywhere; }
+[data-renderbridge] #codexAccount { margin-top: 3px; }
+
+[data-renderbridge] .rb-node-status { display: flex; align-items: center; flex-wrap: wrap; gap: 7px 10px; }
+[data-renderbridge] .rb-badge {
+    border-radius: 999px;
+    padding: 3px 9px;
+    background: #e4edf7;
+    color: #304c6a;
+    font-size: 13px;
+    font-weight: 650;
+}
+
+[data-renderbridge] .rb-badge[data-tone="ready"] { background: #dcefe8; color: var(--green); }
+[data-renderbridge] .rb-badge[data-tone="warning"] { background: #f8ebcf; color: var(--amber); }
+[data-renderbridge] .rb-badge[data-tone="active"] { background: #dbeafe; color: var(--blue); }
+[data-renderbridge] #current { margin-top: 9px; font-size: 17px; line-height: 1.42; font-weight: 650; overflow-wrap: anywhere; }
+[data-renderbridge] .rb-node-details { margin-top: 7px; color: var(--muted); font-size: 13px; }
+[data-renderbridge] .rb-node-details summary { width: max-content; max-width: 100%; cursor: pointer; }
+[data-renderbridge] .rb-node-details #node { padding-top: 3px; overflow-wrap: anywhere; }
+[data-renderbridge] #tracking { margin-top: 4px; }
+[data-renderbridge] #recent { list-style: none; margin: 0; padding: 0; }
+[data-renderbridge] #recent li { margin: 0; padding: 7px 1px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+[data-renderbridge] #recent li:last-child { padding-bottom: 0; }
+
+[data-renderbridge="provider"] header .source { margin-bottom: 3px; color: var(--blue); font-size: 13px; }
+[data-renderbridge="provider"] header > .top + .top { margin-top: 4px; }
+[data-renderbridge="provider"] #binding { overflow-wrap: anywhere; }
+[data-renderbridge="provider"] main {
+    display: grid;
+    grid-template-columns: minmax(0, 1.18fr) minmax(0, 1fr);
+    align-items: stretch;
+    gap: 12px;
+}
+[data-renderbridge="provider"] main .card { margin: 0; }
+[data-renderbridge="provider"] .card:has(#history-title) { grid-column: 1 / -1; }
+[data-renderbridge="provider"] .chart { margin-top: 8px; max-height: 335px; }
+[data-renderbridge="provider"] .chart thead th { background: #dfecf8; }
+[data-renderbridge="provider"] .chart tbody tr:hover { background: rgb(230 240 251 / .7); }
+[data-renderbridge="provider"] .chart td { min-width: 0; }
+[data-renderbridge="provider"] :is(.history-controls, .card:has(#current-title) > .top) h2 { margin-bottom: 0; }
+[data-renderbridge="provider"] .card:has(#current-title) > .top { margin-bottom: 8px; }
+[data-renderbridge="provider"] .history-controls select,
+[data-renderbridge] #claimCode {
+    background: rgb(255 255 255 / .87);
+    color: var(--ink);
+    border-color: #8ca4be;
+}
+[data-renderbridge] #claimForm { margin-top: 8px; }
+[data-renderbridge] #claimForm label { display: inline-block; margin-bottom: 3px; }
+[data-renderbridge] #claimCode { min-width: min(240px, 100%); }
+
+[data-renderbridge] :is(button, select, input, summary, [tabindex]):focus-visible {
+    outline: 2px solid #275ca2;
+    outline-offset: 2px;
+}
+
+@media (max-width: 1020px) {
+    [data-renderbridge="provider"] .metrics:not(.totals) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 760px) {
+    [data-renderbridge] .rb-overview, [data-renderbridge="provider"] main { grid-template-columns: minmax(0, 1fr); }
+    [data-renderbridge="alchemy"] .metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+
+@media (max-width: 480px) {
+    [data-renderbridge="alchemy"] .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+    :root[data-renderbridge], [data-renderbridge] .card, [data-renderbridge] .metric {
+        background: Canvas;
+        backdrop-filter: none;
+    }
+}

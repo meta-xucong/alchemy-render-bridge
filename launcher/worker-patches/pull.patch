@@ -1,0 +1,2544 @@
+diff --git a/render_bridge/agent/client.py b/render_bridge/agent/client.py
+index 20360c0..434d0c7 100644
+--- a/render_bridge/agent/client.py
++++ b/render_bridge/agent/client.py
+@@ -2,11 +2,16 @@
+ from __future__ import annotations
+ 
+ import ipaddress
++import logging
+ import os
+ from urllib.parse import quote, urlsplit
+ 
+ import httpx
+ 
++_LOG = logging.getLogger(__name__)
++_FAST_UPLOAD_MAX_BYTES = 2 * 1024 * 1024
++_FAST_UPLOAD_TIMEOUT = httpx.Timeout(30, read=12, write=12)
++
+ 
+ class NodeHTTPError(RuntimeError):
+     def __init__(self, status: int, code: str):
+@@ -15,10 +20,21 @@ class NodeHTTPError(RuntimeError):
+ 
+ 
+ def validated_url(url: str) -> str:
++    """Validate an HTTPS origin for clients that require a pathless URL."""
++    return _validated_url(url, allow_base_path=False)
++
++
++def validated_bridge_url(url: str) -> str:
++    """Validate a Bridge HTTPS URL, including a reverse-proxy base path."""
++    return _validated_url(url, allow_base_path=True)
++
++
++def _validated_url(url: str, *, allow_base_path: bool) -> str:
+     parsed = urlsplit(url)
+     if parsed.username or parsed.password or parsed.query or parsed.fragment:
+         raise ValueError('Endpoint must not contain credentials, query or fragment')
+-    if parsed.path not in ('', '/') or not parsed.hostname:
++    if (not parsed.hostname or
++            (not allow_base_path and parsed.path not in ('', '/'))):
+         raise ValueError('Endpoint must be an origin without a path')
+     if parsed.scheme == 'https':
+         return url.rstrip('/')
+@@ -34,14 +50,19 @@ def validated_url(url: str) -> str:
+ class HttpNodeClient:
+     prefix = '/bridge/node/v1'
+ 
+-    def __init__(self, url: str, token: str, *, transport=None):
++    def __init__(self, url: str, token: str, *, transport=None, fast_upload_retry=False):
+         if not token or any(ord(c) < 33 or ord(c) > 126 for c in token):
+             raise ValueError('An explicit node token is required')
+         ca_bundle = os.environ.get('BRIDGE_CA_BUNDLE')
+-        self.http = httpx.Client(base_url=validated_url(url),
++        bridge_url = validated_bridge_url(url)
++        self._base_path = bool(urlsplit(bridge_url).path.strip('/'))
++        self._fast_upload_retry = fast_upload_retry
++        base_url = bridge_url.rstrip('/') + '/'
++        proxy = os.environ.get('BRIDGE_HTTP_PROXY')
++        self.http = httpx.Client(base_url=base_url,
+                                  headers={'Authorization': 'Bearer ' + token},
+                                  timeout=30, follow_redirects=False, trust_env=False,
+-                                 verify=ca_bundle or True,
++                                 verify=ca_bundle or True, proxy=proxy or None,
+                                  transport=transport)
+ 
+     @staticmethod
+@@ -49,7 +70,10 @@ class HttpNodeClient:
+         return quote(str(value), safe='')
+ 
+     def request(self, method, path, **kwargs):
+-        response = self.http.request(method, self.prefix + path, **kwargs)
++        request_path = self.prefix + path
++        if self._base_path:
++            request_path = request_path.lstrip('/')
++        response = self.http.request(method, request_path, **kwargs)
+         if not 200 <= response.status_code < 300:
+             try:
+                 code = response.json()['error']['code']
+@@ -106,8 +130,18 @@ class HttpNodeClient:
+                             json={'claim_id': claim_id, 'payload': payload}).json()
+ 
+     def put_upload(self, upload_id, claim_id, content, mime_type):
+-        return self.request('PUT', f'/uploads/{self.key(upload_id)}/content', content=content,
+-                            headers={'X-Bridge-Claim': claim_id, 'Content-Type': mime_type}).json()
++        path = f'/uploads/{self.key(upload_id)}/content'
++        headers = {'X-Bridge-Claim': claim_id, 'Content-Type': mime_type}
++        if self._fast_upload_retry and isinstance(content, bytes) and len(content) <= _FAST_UPLOAD_MAX_BYTES:
++            try:
++                return self.request('PUT', path, content=content, headers=headers,
++                                    timeout=_FAST_UPLOAD_TIMEOUT).json()
++            except (httpx.ReadTimeout, httpx.WriteTimeout) as exc:
++                # The failed connection is evicted by HTTPX. The Bridge accepts a replay
++                # of the same reserved slot, including when it already stored these bytes.
++                _LOG.warning('Artifact PUT %s after a 12s inactivity limit (%s bytes); retrying the same upload once',
++                             type(exc).__name__, len(content))
++        return self.request('PUT', path, content=content, headers=headers).json()
+ 
+     def commit(self, upload_id, claim_id):
+         return self.request('POST', f'/uploads/{self.key(upload_id)}/commit',
+diff --git a/render_bridge/agent/codex_channel.py b/render_bridge/agent/codex_channel.py
+new file mode 100644
+index 0000000..93bff79
+--- /dev/null
++++ b/render_bridge/agent/codex_channel.py
+@@ -0,0 +1,229 @@
++"""Durable local FIFO for Agents sharing one Codex execution slot."""
++from contextlib import ExitStack, closing, contextmanager
++import json
++import os
++from pathlib import Path
++import sqlite3
++import time
++import uuid
++
++from .journal import AgentBusy, InstanceLock
++
++
++_WAITING_SECONDS = 300
++_UNRESOLVED = ('start_requested', 'execution_unknown', 'failure_report_pending',
++               'timeout_report_pending', 'artifact_ready')
++_JOURNAL_STATUS = '''SELECT task_id, attempt_id, state,
++    json_extract(record,'$.task_id') AS bound_task_id,
++    json_extract(record,'$.attempt_id') AS bound_attempt_id,
++    json_extract(record,'$.state') AS bound_state,
++    json_extract(record,'$.profile_id') AS profile_id,
++    json_extract(record,'$.receipt_id') AS receipt_id,
++    json_extract(record,'$.terminal_failure_ref') AS terminal_failure_ref,
++    json_extract(record,'$.terminal_failure.reason_code') AS terminal_failure_reason,
++    json_type(record,'$.channel_terminal_failure_confirmed') = 'true' AS terminal_failure_confirmed,
++    json_type(record,'$.channel_terminal_confirmed') = 'true' AS terminal_confirmed,
++    CASE WHEN json_type(record,'$.channel_rejected_ticket') = 'integer'
++        THEN json_extract(record,'$.channel_rejected_ticket') END AS rejected_ticket
++    FROM attempts'''
++
++
++def _bound_status(row):
++    if (row['bound_task_id'], row['bound_attempt_id'], row['bound_state']) != (
++            row['task_id'], row['attempt_id'], row['state']):
++        raise ValueError('Original Agent journal record binding mismatch')
++    return row
++
++
++def _has_confirmation(record, key):
++    return isinstance(record[key], str) and bool(record[key])
++
++
++class CodexChannel:
++    def __init__(self, config, state_dir: Path, *, clock=time.time):
++        self.clock = clock
++        self.member = os.path.normcase(str(state_dir.resolve()))
++        members = sorted(os.path.normcase(str(path.resolve())) for path in config.member_state_dirs)
++        if self.member not in members:
++            raise ValueError('Agent state directory is missing from codex_channel.member_state_dirs')
++        directory = config.directory.resolve()
++        directory.mkdir(parents=True, exist_ok=True)
++        self.db = directory / 'codex-channel.sqlite'
++        signature = json.dumps(members)
++        with self._transaction() as con:
++            con.execute('''CREATE TABLE IF NOT EXISTS membership (
++                singleton INTEGER PRIMARY KEY CHECK(singleton=1), member_roots TEXT NOT NULL)''')
++            con.execute('''CREATE TABLE IF NOT EXISTS tickets (
++                id INTEGER PRIMARY KEY AUTOINCREMENT, member TEXT NOT NULL, task_id TEXT NOT NULL,
++                attempt_id TEXT NOT NULL, waiting_until REAL, preparing INTEGER NOT NULL DEFAULT 0,
++                UNIQUE(member, task_id, attempt_id))''')
++            if 'preparing' not in {row['name'] for row in con.execute('PRAGMA table_info(tickets)')}:
++                con.execute('ALTER TABLE tickets ADD COLUMN preparing INTEGER NOT NULL DEFAULT 0')
++            con.execute('''CREATE TABLE IF NOT EXISTS unarmed_starts (
++                token TEXT PRIMARY KEY, member TEXT NOT NULL, task_id TEXT NOT NULL, attempt_id TEXT NOT NULL)''')
++            configured = con.execute('SELECT member_roots FROM membership').fetchone()
++            if configured is None:
++                # All old workers must be stopped before the first configured Agent starts.
++                self._import_unresolved(con, members)
++                con.execute('INSERT INTO membership VALUES(1,?)', (signature,))
++            elif configured['member_roots'] != signature:
++                raise ValueError('Codex channel member state directories differ from the registered membership')
++
++    @contextmanager
++    def _transaction(self):
++        with closing(sqlite3.connect(self.db)) as con:
++            con.row_factory = sqlite3.Row
++            con.execute('PRAGMA synchronous=FULL')
++            with con:
++                con.execute('BEGIN IMMEDIATE')
++                yield con
++
++    @staticmethod
++    @contextmanager
++    def _journal(member):
++        path = Path(member) / 'agent.sqlite'
++        try:
++            path.stat()
++        except FileNotFoundError:
++            yield None
++            return
++        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as journal:
++            journal.row_factory = sqlite3.Row
++            yield journal
++
++    def _import_unresolved(self, con, members):
++        placeholders = ','.join('?' for _ in _UNRESOLVED)
++        for member in members:
++            with self._journal(member) as journal:
++                # A fresh member can be creating its AgentJournal concurrently.
++                # It has no attempts until that journal's attempts table exists.
++                if journal is None or journal.execute(
++                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='attempts'").fetchone() is None:
++                    continue
++                for row in journal.execute(
++                        f'{_JOURNAL_STATUS} WHERE state IN ({placeholders})', _UNRESOLVED):
++                    if _bound_status(row)['profile_id'] in (None, 'codex-image'):
++                        con.execute('INSERT INTO tickets (member, task_id, attempt_id) VALUES (?,?,?)',
++                                    (member, row['task_id'], row['attempt_id']))
++
++    @staticmethod
++    def _preparation_lock(member):
++        return InstanceLock(Path(member) / 'codex-preparation.lock')
++
++    def _expire_waiting(self, con, now):
++        con.execute('DELETE FROM tickets WHERE preparing=0 AND waiting_until <= ?', (now,))
++        for ticket in con.execute(
++                'SELECT id, member FROM tickets WHERE preparing=1 AND waiting_until <= ?', (now,)).fetchall():
++            try:
++                # Only the current head can take this lock, and it takes it
++                # before publishing preparation. Process exit releases it.
++                with self._preparation_lock(ticket['member']):
++                    con.execute('DELETE FROM tickets WHERE id=?', (ticket['id'],))
++            except AgentBusy:
++                continue
++
++    def _reconcile_armed(self, con):
++        # A NULL waiting deadline is an armed slot. Only its original journal
++        # can retire it, even if the Agent or the original claim has expired.
++        for ticket in con.execute('SELECT * FROM tickets WHERE waiting_until IS NULL').fetchall():
++            with self._journal(ticket['member']) as journal:
++                if journal is None:
++                    continue
++                row = journal.execute(f'{_JOURNAL_STATUS} WHERE task_id=? AND attempt_id=?',
++                                      (ticket['task_id'], ticket['attempt_id'])).fetchone()
++                if row is None:
++                    continue
++                record = _bound_status(row)
++            if record['profile_id'] not in (None, 'codex-image'):
++                continue
++            state = record['state']
++            if ((state == 'complete' and _has_confirmation(record, 'receipt_id'))
++                    or (state == 'terminal_failed' and _has_confirmation(record, 'terminal_failure_ref')
++                        and record['terminal_failure_reason'] != 'codex_turn_timed_out'
++                        and (record['terminal_failure_confirmed'] == 1
++                             or _has_confirmation(record, 'terminal_failure_reason')))
++                    or (state in ('canceled', 'failed', 'expired')
++                        and record['terminal_confirmed'] == 1)
++                    or (state == 'prepared' and record['rejected_ticket'] == ticket['id'])):
++                con.execute('DELETE FROM tickets WHERE id=?', (ticket['id'],))
++
++    @staticmethod
++    def _head(con):
++        # Imported pre-existing occupancies may be multiple. None can be
++        # overtaken by waiting tickets, regardless of insertion order.
++        return con.execute('SELECT id, member, waiting_until, preparing FROM tickets '
++                           'ORDER BY waiting_until IS NOT NULL, id LIMIT 1').fetchone()
++
++    def has_armed(self):
++        """Refresh exact terminal evidence and expose only slot occupancy."""
++        with self._transaction() as con:
++            self._reconcile_armed(con)
++            head = self._head(con)
++            return head is not None and head['waiting_until'] is None
++
++    def join(self, task_id, attempt_id):
++        """Retain this delivery's place. Return its ticket when it may prepare."""
++        with self._transaction() as con:
++            now = self.clock()
++            self._reconcile_armed(con)
++            self._expire_waiting(con, now)
++            con.execute('''INSERT INTO tickets (member, task_id, attempt_id, waiting_until)
++                VALUES (?,?,?,?) ON CONFLICT(member, task_id, attempt_id)
++                DO UPDATE SET waiting_until=excluded.waiting_until WHERE waiting_until IS NOT NULL''',
++                        (self.member, task_id, attempt_id, now + _WAITING_SECONDS))
++            head = self._head(con)
++            ticket = con.execute('SELECT id FROM tickets WHERE member=? AND task_id=? AND attempt_id=?',
++                                 (self.member, task_id, attempt_id)).fetchone()
++            return ticket['id'] if head['waiting_until'] is not None and head['id'] == ticket['id'] else None
++
++    @contextmanager
++    def prepare(self, ticket):
++        """Keep the FIFO head while its Agent is actively preparing it."""
++        with ExitStack() as locks:
++            with self._transaction() as con:
++                self._reconcile_armed(con)
++                self._expire_waiting(con, self.clock())
++                head = self._head(con)
++                allowed = (head is not None and head['waiting_until'] is not None
++                           and head['id'] == ticket and head['member'] == self.member)
++                if allowed:
++                    locks.enter_context(self._preparation_lock(self.member))
++                    con.execute('UPDATE tickets SET preparing=1 WHERE id=?', (ticket,))
++            try:
++                yield allowed
++            finally:
++                if allowed:
++                    with self._transaction() as con:
++                        con.execute('DELETE FROM tickets WHERE id=? AND waiting_until IS NOT NULL', (ticket,))
++
++    def arm(self, ticket, persist_start):
++        """Commit the original journal latch and occupancy before requesting start."""
++        token = uuid.uuid4().hex
++        with self._transaction() as con:
++            head = self._head(con)
++            if (head is None or head['waiting_until'] is None or head['id'] != ticket
++                    or head['member'] != self.member or not head['preparing']):
++                return False
++            con.execute('''INSERT INTO unarmed_starts (token, member, task_id, attempt_id)
++                SELECT ?,member,task_id,attempt_id FROM tickets WHERE id=?''', (token, ticket))
++        persist_start(token)
++        with self._transaction() as con:
++            updated = con.execute('UPDATE tickets SET waiting_until=NULL WHERE id=? AND member=? '
++                                  'AND preparing=1 AND waiting_until IS NOT NULL', (ticket, self.member))
++            if updated.rowcount != 1:
++                return False
++            # Removing this proof and authorizing start are one durable commit.
++            if con.execute('DELETE FROM unarmed_starts WHERE token=?', (token,)).rowcount != 1:
++                raise RuntimeError('Codex start authorization record disappeared')
++            return True
++
++    def reset_unarmed(self, task_id, attempt_id, token, persist_reset):
++        """Clear a local latch only with matching proof of no authorization."""
++        with self._transaction() as con:
++            proof = con.execute('SELECT 1 FROM unarmed_starts WHERE token=? AND member=? AND task_id=? AND attempt_id=?',
++                                (token, self.member, task_id, attempt_id)).fetchone()
++            if proof is None:
++                return False
++            persist_reset()
++            con.execute('DELETE FROM unarmed_starts WHERE token=?', (token,))
++            return True
+diff --git a/render_bridge/agent/config.py b/render_bridge/agent/config.py
+index c0ce8d8..4ba0563 100644
+--- a/render_bridge/agent/config.py
++++ b/render_bridge/agent/config.py
+@@ -7,6 +7,32 @@ from render_bridge.executors.codex import CodexConfig
+ from render_bridge.profiles import enabled_profile_ids
+ 
+ 
++def _absolute_local_path(value):
++    if not isinstance(value, str) or not value or '\x00' in value:
++        raise ValueError('Codex channel paths must be absolute local filesystem paths')
++    path = Path(value)
++    if not path.is_absolute() or path.drive.startswith(('\\\\', '//')):
++        raise ValueError('Codex channel paths must be absolute local filesystem paths')
++    return path.resolve()
++
++
++@dataclass(frozen=True)
++class CodexChannelConfig:
++    directory: Path
++    member_state_dirs: tuple[Path, ...]
++
++    @classmethod
++    def from_mapping(cls, value):
++        if (not isinstance(value, dict) or set(value) != {'directory', 'member_state_dirs'}
++                or not isinstance(value['member_state_dirs'], list) or not value['member_state_dirs']):
++            raise ValueError('codex_channel requires a directory and a nonempty list of member state directories')
++        directory = _absolute_local_path(value['directory'])
++        members = tuple(_absolute_local_path(path) for path in value['member_state_dirs'])
++        if directory in members or len(set(members)) != len(members):
++            raise ValueError('Codex channel directory and member state directories must be distinct')
++        return cls(directory, members)
++
++
+ @dataclass(frozen=True)
+ class AgentConfig:
+     enabled_profiles: tuple[str, ...] = ('fake-image',)
+@@ -14,6 +40,7 @@ class AgentConfig:
+     account_health_probe_enabled: bool = False
+     health_revalidation_generation: int = 0
+     codex: CodexConfig = field(default_factory=CodexConfig)
++    codex_channel: CodexChannelConfig | None = None
+ 
+     def __post_init__(self):
+         object.__setattr__(self, 'enabled_profiles', enabled_profile_ids(self.enabled_profiles))
+@@ -25,12 +52,15 @@ class AgentConfig:
+             raise ValueError('health_reporting_enabled must be boolean')
+         if not isinstance(self.codex, CodexConfig):
+             raise ValueError('codex must be a Codex configuration object')
++        if self.codex_channel is not None and not isinstance(self.codex_channel, CodexChannelConfig):
++            raise ValueError('codex_channel must be a Codex channel configuration object')
+ 
+     @classmethod
+     def from_mapping(cls, value):
+         if not isinstance(value, dict):
+             raise ValueError('Agent config must be an object')
+-        if set(value) - {'enabled_profiles', 'codex', 'health_reporting_enabled', 'health_revalidation_generation', 'account_health_probe_enabled'}:
++        if set(value) - {'enabled_profiles', 'codex', 'codex_channel', 'health_reporting_enabled',
++                         'health_revalidation_generation', 'account_health_probe_enabled'}:
+             raise ValueError('Unknown Agent configuration fields; tokens belong in environment')
+         codex = value.get('codex', {})
+         if not isinstance(codex, dict):
+@@ -40,7 +70,9 @@ class AgentConfig:
+         return cls(enabled_profiles=enabled_profile_ids(value.get('enabled_profiles', ['fake-image'])),
+                    codex=CodexConfig(**codex), health_reporting_enabled=value.get('health_reporting_enabled', False),
+                    health_revalidation_generation=value.get('health_revalidation_generation', 0),
+-                   account_health_probe_enabled=value.get('account_health_probe_enabled', False))
++                   account_health_probe_enabled=value.get('account_health_probe_enabled', False),
++                   codex_channel=(CodexChannelConfig.from_mapping(value['codex_channel'])
++                                  if 'codex_channel' in value else None))
+ 
+     @classmethod
+     def load(cls, path: Path | None = None):
+diff --git a/render_bridge/agent/hatchet_sidecar.py b/render_bridge/agent/hatchet_sidecar.py
+index 7462756..f93773b 100644
+--- a/render_bridge/agent/hatchet_sidecar.py
++++ b/render_bridge/agent/hatchet_sidecar.py
+@@ -16,7 +16,7 @@ import sys
+ import time
+ from urllib.parse import urlsplit
+ 
+-from .client import HttpNodeClient, validated_url
++from .client import HttpNodeClient, validated_bridge_url, validated_url
+ from .runner import NodeAgent
+ from .registry import ExecutorRegistry
+ 
+@@ -30,7 +30,7 @@ def task_name_for_bridge_url(url):
+     URL therefore identifies the execution ledger for this local runtime and
+     gives its dispatcher and worker the same isolated Hatchet task name.
+     """
+-    canonical = validated_url(url)
++    canonical = validated_bridge_url(url)
+     suffix = hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:12]
+     return f'{TASK_NAME}-{suffix}'
+ 
+@@ -179,6 +179,8 @@ def main(argv=None):
+     pull.add_argument('--state-dir', type=Path, required=True)
+     pull.add_argument('--config', type=Path)
+     pull.add_argument('--interval', type=float, default=2)
++    pull.add_argument('--fast-upload-retry', action='store_true',
++                      help='Retry small artifact PUTs once after 12 seconds of read/write inactivity')
+     args = parser.parse_args(argv)
+     task_name = task_name_for_bridge_url(args.url)
+     client = None
+@@ -221,7 +223,7 @@ def main(argv=None):
+             token = os.environ.get('BRIDGE_NODE_TOKEN')
+             if not token:
+                 raise ValueError('BRIDGE_NODE_TOKEN is required')
+-            client = HttpNodeClient(args.url, token)
++            client = HttpNodeClient(args.url, token, fast_upload_retry=args.fast_upload_retry)
+             registry = ExecutorRegistry.from_config(args.state_dir / 'executors', args.config)
+             node = NodeAgent(client, args.state_dir, registry=registry)
+             node._worker_running = True
+@@ -246,7 +248,7 @@ def main(argv=None):
+                     try:
+                         task_id = client.next_task()
+                         if task_id:
+-                            node.execute_task(task_id)
++                            node.execute_task(task_id, from_pull_offer=True)
+                     except Exception:
+                         pass  # Outbound HTTPS polling retries after the interval.
+                     time.sleep(args.interval)
+diff --git a/render_bridge/agent/health.py b/render_bridge/agent/health.py
+index 8c641e4..6b8e300 100644
+--- a/render_bridge/agent/health.py
++++ b/render_bridge/agent/health.py
+@@ -70,7 +70,6 @@ class ProfileHealthReporter:
+                                 evidence = 'account_status'
+                             elif allowed is False:
+                                 health, reason, evidence = 'unavailable', 'probe_failed', 'account_status'
+-                                self.journal.record_health_fault(name, reason, 'status-'+str(self.clock()), self.registry.health_revalidation_generation)
+                             elif self.journal.health_fault(name) is None:
+                                 health, reason, evidence = 'unknown', 'unverified', 'none'
+                     # These flags are only pre-existing local acceptance gates, not
+@@ -78,9 +77,13 @@ class ProfileHealthReporter:
+                 fault = self.journal.health_fault(name)
+                 if fault and health == 'available':
+                     if fault['reason'] == 'tool_missing' or evidence == 'account_status' or (revalidated and self.registry.health_revalidation_generation > fault['generation']):
+-                        self.journal.clear_health_fault(name)
++                        self.journal.clear_health_fault(name, fault['evidence_id'])
+                     else:
+                         health, reason, evidence = 'unavailable', fault['reason'], 'provider_error'
++                        if reason == 'probe_failed':
++                            # A single provider observation is one revision. Future
++                            # local preflight reports must not replay it as new failures.
++                            self.journal.clear_health_fault(name, fault['evidence_id'])
+                 reports.append(dict(profile_id=name, profile_revision='1',
+                     report_revision=self.journal.next_health_revision(name),
+                     health=health, reason_code=reason, evidence_kind=evidence,
+diff --git a/render_bridge/agent/journal.py b/render_bridge/agent/journal.py
+index 94dd15f..1bcc6ff 100644
+--- a/render_bridge/agent/journal.py
++++ b/render_bridge/agent/journal.py
+@@ -138,7 +138,10 @@ class AgentJournal:
+ 
+     def record_health_fault(self, profile, reason, evidence_id, generation):
+         with self.connection() as con:
+-            con.execute('INSERT INTO health_faults VALUES(?,?,?,?) ON CONFLICT(profile) DO UPDATE SET reason=excluded.reason,evidence_id=excluded.evidence_id,generation=excluded.generation WHERE health_faults.evidence_id!=excluded.evidence_id',
++            con.execute('''INSERT INTO health_faults VALUES(?,?,?,?) ON CONFLICT(profile) DO UPDATE
++                SET reason=excluded.reason,evidence_id=excluded.evidence_id,generation=excluded.generation
++                WHERE health_faults.evidence_id!=excluded.evidence_id
++                AND (excluded.reason!='probe_failed' OR health_faults.reason NOT IN ('auth_unavailable','quota_exhausted'))''',
+                         (profile, reason, evidence_id, generation))
+ 
+     def health_fault(self, profile):
+@@ -146,6 +149,6 @@ class AgentJournal:
+             row = con.execute('SELECT * FROM health_faults WHERE profile=?', (profile,)).fetchone()
+             return dict(row) if row else None
+ 
+-    def clear_health_fault(self, profile):
++    def clear_health_fault(self, profile, evidence_id):
+         with self.connection() as con:
+-            con.execute('DELETE FROM health_faults WHERE profile=?', (profile,))
++            con.execute('DELETE FROM health_faults WHERE profile=? AND evidence_id=?', (profile, evidence_id))
+diff --git a/render_bridge/agent/local_status.py b/render_bridge/agent/local_status.py
+index f1a44ae..c58f4d4 100644
+--- a/render_bridge/agent/local_status.py
++++ b/render_bridge/agent/local_status.py
+@@ -18,6 +18,7 @@ button{border:0;border-radius:8px;background:#1457d9;color:white;padding:9px 14p
+ </style></head><body><header><div class="row"><div><h1>本机 RenderBridge 节点</h1><div id="node">正在读取节点…</div></div>
+ <button id="refresh" type="button">立即刷新</button></div><p class="muted">每 5 秒自动更新。未知和待处理任务单独显示。</p><div id="tracking" class="muted">统计启用时间：读取中</div><div id="updated" class="muted">尚未更新</div></header>
+ <section class="card"><h2>当前状态</h2><div id="current">正在读取…</div></section>
++<section class="card"><h2>Codex 状态</h2><div id="codexHealth" aria-live="polite">正在读取…</div><p id="codexAccount" class="muted">正在读取账号状态…</p></section>
+ <section class="card"><h2>Alchemy账号绑定</h2><div id="accountBinding" aria-live="polite">正在读取…</div><p class="muted">仅显示当前节点的绑定状态和账号编号。</p></section>
+ <section class="card"><h2>累计执行次数</h2><div class="metrics">
+ <div class="metric">总开始数<strong id="total">—</strong></div><div class="metric">成功<strong id="success">—</strong></div>
+@@ -33,17 +34,33 @@ button{border:0;border-radius:8px;background:#1457d9;color:white;padding:9px 14p
+ <section class="card"><h2>最近执行</h2><ul id="recent"><li>尚无记录</li></ul></section>
+ <script>
+ const labels={active:'正常',draining:'暂停接新任务',revoked:'已撤销',online:'在线',available:'空闲',busy:'忙碌',attention:'需要处理',offline:'离线',assigned:'已分配',claimed:'已领取',running:'执行中',uploading:'上传结果',awaiting_user:'等待本机操作',execution_unknown:'执行结果待确认',succeeded:'成功',failed:'失败',cancelled:'已取消',queued:'排队中',artifacts_ready:'图片已提交'};
++const reasons={auth_unavailable:'Codex 账号认证不可用',quota_exhausted:'Codex 额度不足',usage_unavailable:'普通用量当前不可用',tool_missing:'未找到 Codex',version_unsupported:'CLI 版本未通过验收',resource_unavailable:'本机资源不足',probe_failed:'检查未通过',stale:'状态报告已过期',unverified:'等待可核验报告',codex_turn_timed_out:'执行超时',codex_image_generation_failed:'生图失败',codex_single_image_event_required:'未取得可核验的原图',codex_execution_requires_reconciliation:'原执行需要对账',execution_requires_reconciliation:'原执行需要对账',execution_reconciliation_overdue:'执行租约已到期，原任务仍待确认'};
+ const label=(v)=>labels[v]||v||'未知'; const set=(id,v)=>{document.getElementById(id).textContent=String(v??0)};
+ function stamp(v){if(!v)return '—';const d=new Date(v);return Number.isNaN(d.valueOf())?'—':d.toLocaleString()}
+ function elapsed(v){if(!v)return '';const seconds=Math.max(0,Math.floor((Date.now()-new Date(v).valueOf())/1000));return ` · 已运行 ${Math.floor(seconds/60)}分${seconds%60}秒`}
++let codexSnapshot={};
++function renderCodex(h) {
++  const expires=Date.parse(h.valid_until);
++  if (h.observed_at && !(expires>Date.now())) h={...h,health:'unknown',account:'unknown',reason_code:'stale'};
++  const usable=h.health==='available'?'本机工具就绪':h.health==='unavailable'?'本机工具不可用':'本机工具状态未知';
++  const note=reasons[h.reason_code];
++  set('codexHealth',[usable,note,h.observed_at?'报告 '+stamp(h.observed_at):''].filter(Boolean).join(' · '));
++  const account=h.account==='verified'?'账号可用（有核验记录）':reasons[h.account]||'账号状态未知';
++  const previous=h.account==='unknown'&&reasons[h.last_account_fault];
++  set('codexAccount',previous?account+' · 上次确认：'+previous:account);
++}
+ function render(data){const n=data.node||{},m=data.metrics||{},c=data.current_execution;const binding=data.account_binding||{};const heartbeat=Number.isInteger(n.heartbeat_age_seconds)?` · 心跳 ${n.heartbeat_age_seconds} 秒前`:'';document.getElementById('node').textContent=`${n.node_id||'未知节点'} · ${n.executor_instance||''} · ${label(n.state)} / ${label(n.availability)}${heartbeat}`;
++codexSnapshot=data.codex_health||{};
++if(n.state==='revoked'||n.availability==='offline') codexSnapshot={...codexSnapshot,health:'unknown',account:'unknown',reason_code:'stale'};
++renderCodex(codexSnapshot);
+ const account=document.getElementById('accountBinding');if(binding.available!==true){account.textContent='Alchemy账号绑定状态暂不可用，节点运行不受影响。'}else if(binding.bound===true&&Number.isSafeInteger(binding.account_user_id)&&binding.account_user_id>0){account.textContent=`已绑定 Alchemy 账号 #${binding.account_user_id}`}else if(binding.bound===false){account.textContent='当前节点未绑定 Alchemy 账号。'}else{account.textContent='Alchemy账号绑定状态暂不可用，节点运行不受影响。'}
+-document.getElementById('current').textContent=c?`${label(c.state)} · ${c.profile||'未知工具'} · 开始于 ${stamp(c.started_at)}${elapsed(c.started_at)}${c.counted?'':' · 尚未计入执行次数'}`:'当前没有分配中的任务';
++const attention=c?.attention_code?(reasons[c.attention_code]||'等待核验原执行证据'):c?.state==='execution_unknown'?'等待核验原执行证据':'';
++document.getElementById('current').textContent=c?`${label(c.state)} · ${c.profile||'未知工具'} · 开始于 ${stamp(c.started_at)}${elapsed(c.started_at)}${c.counted?'':' · 尚未计入执行次数'}${attention?' · '+attention:''}`:'当前没有分配中的任务';
+ set('total',m.total_started);set('success',m.succeeded);set('failed',m.failed);set('progress',m.in_progress);set('waiting',m.awaiting_user);set('unknown',m.unknown);set('canceled',m.canceled);
+-const list=document.getElementById('recent');list.replaceChildren();for(const item of data.recent_executions||[]){const li=document.createElement('li');const reason=item.failure_code?` · ${item.failure_code}`:'';li.textContent=`${label(item.state)} · ${item.profile||'未知工具'} · ${stamp(item.started_at)}${reason}`;list.append(li)}if(!list.children.length){const li=document.createElement('li');li.textContent='尚无记录';list.append(li)}document.getElementById('tracking').textContent=`统计启用时间：${stamp(data.tracking_since)}`;document.getElementById('updated').textContent=`最近更新：${new Date().toLocaleTimeString()}`}
+-let busy=false;async function refresh(){if(busy)return;busy=true;try{const r=await fetch('/api/status',{cache:'no-store',credentials:'same-origin'});if(!r.ok)throw Error();render(await r.json())}catch{document.getElementById('current').textContent='状态暂不可用，节点生成进程会继续运行。下方数据为上次成功读取。';document.getElementById('updated').textContent=`读取失败：${new Date().toLocaleTimeString()}`}finally{busy=false}}
++const list=document.getElementById('recent');list.replaceChildren();for(const item of data.recent_executions||[]){const li=document.createElement('li');const reason=item.failure_code?` · ${reasons[item.failure_code]||item.failure_code}`:'';li.textContent=`${label(item.state)} · ${item.profile||'未知工具'} · ${stamp(item.started_at)}${reason}`;list.append(li)}if(!list.children.length){const li=document.createElement('li');li.textContent='尚无记录';list.append(li)}document.getElementById('tracking').textContent=`统计启用时间：${stamp(data.tracking_since)}`;document.getElementById('updated').textContent=`最近更新：${new Date().toLocaleTimeString()}`}
++let busy=false;async function refresh(){if(busy)return;busy=true;try{const r=await fetch('/api/status',{cache:'no-store',credentials:'same-origin',signal:AbortSignal.timeout(15000)});if(!r.ok)throw Error();render(await r.json())}catch{codexSnapshot={...codexSnapshot,health:'unknown',account:'unknown',reason_code:'stale'};renderCodex(codexSnapshot);set('node','节点状态暂不可用');document.getElementById('current').textContent='状态暂不可用，下方数据为上次成功读取。';document.getElementById('updated').textContent=`读取失败：${new Date().toLocaleTimeString()}`}finally{busy=false}}
+ document.getElementById('claimForm').addEventListener('submit',async(event)=>{event.preventDefault();const input=document.getElementById('claimCode');const result=document.getElementById('claimResult');const button=document.getElementById('claimSubmit');let payload;try{payload=JSON.stringify({challenge:input.value.trim()});input.value='';button.disabled=true;result.textContent='';const r=await fetch('/api/reward-claims/confirm',{method:'POST',headers:{'Content-Type':'application/json'},body:payload,cache:'no-store',credentials:'same-origin'});payload='';if(!r.ok)throw Error();const value=await r.json();if(value.confirmed!==true)throw Error();result.textContent='\u5df2\u786e\u8ba4\u7ed1\u5b9a';}catch{payload='';input.value='';result.textContent='\u786e\u8ba4\u5931\u8d25\uff0c\u8bf7\u91cd\u65b0\u68c0\u67e5\u7ed1\u5b9a\u7801';}finally{input.value='';button.disabled=false;}});
+-document.getElementById('refresh').addEventListener('click',refresh);refresh();setInterval(refresh,5000);
++document.getElementById('refresh').addEventListener('click',refresh);refresh();setInterval(refresh,5000);setInterval(()=>renderCodex(codexSnapshot),1000);
+ </script></body></html>"""
+ 
+ 
+diff --git a/render_bridge/agent/pool_client.py b/render_bridge/agent/pool_client.py
+index c190606..b2d611e 100644
+--- a/render_bridge/agent/pool_client.py
++++ b/render_bridge/agent/pool_client.py
+@@ -56,6 +56,10 @@ class PoolNodeHTTPClient(HttpNodeClient):
+         self._assignments[task_id] = assignment_id
+         return task
+ 
++    def task_for_assignment(self, task_id, assignment_id):
++        path = f"/assignments/{self.key(assignment_id)}/tasks/{self.key(task_id)}"
++        return self.request("GET", path, timeout=5).json()
++
+     def claim(self, task_id, mode="execute"):
+         return self.request("POST", f"/assignments/{self.key(self._assignment(task_id))}/claim",
+                             json={"mode": mode}).json()
+@@ -69,7 +73,10 @@ class PoolNodeHTTPClient(HttpNodeClient):
+                             json={"claim_id": claim_id}).json()
+ 
+     def attention(self, task_id, attempt_id, code):
+-        return self.request("POST", f"/assignments/{self.key(self._assignment(task_id))}/attention",
++        return self.attention_for_assignment(self._assignment(task_id), attempt_id, code)
++
++    def attention_for_assignment(self, assignment_id, attempt_id, code):
++        return self.request("POST", f"/assignments/{self.key(assignment_id)}/attention",
+                             json={"attempt_id": attempt_id, "code": code}).json()
+ 
+     def terminal_failure(self, task_id, attempt_id, evidence):
+@@ -81,7 +88,10 @@ class PoolNodeHTTPClient(HttpNodeClient):
+                             json={"attempt_id": attempt_id}).json()
+ 
+     def unknown(self, task_id, claim_id):
+-        return self.request("POST", f"/assignments/{self.key(self._assignment(task_id))}/unknown",
++        return self.unknown_for_assignment(self._assignment(task_id), claim_id)
++
++    def unknown_for_assignment(self, assignment_id, claim_id):
++        return self.request("POST", f"/assignments/{self.key(assignment_id)}/unknown",
+                             json={"claim_id": claim_id}).json()
+ 
+     def input_content(self, task_id, input_id, claim_id):
+diff --git a/render_bridge/agent/pool_node.py b/render_bridge/agent/pool_node.py
+index 4d75dd0..c510e4d 100644
+--- a/render_bridge/agent/pool_node.py
++++ b/render_bridge/agent/pool_node.py
+@@ -353,6 +353,12 @@ def main(argv=None):
+     manual.add_argument("--confirm-single-original", action="store_true", required=True)
+     manual.add_argument("task_id")
+     manual.add_argument("file", type=Path)
++    for command in ("reconcile-codex-completed", "reconcile-codex-interrupted"):
++        reconcile = sub.add_parser(command, help="Verify one existing Codex attempt and its local rollout")
++        reconcile.add_argument("--state-dir", type=Path, required=True)
++        reconcile.add_argument("--config", type=Path, required=True)
++        reconcile.add_argument("task_id")
++        reconcile.add_argument("rollout_file", type=Path)
+     args = parser.parse_args(argv)
+     try:
+         if args.command == "enroll":
+@@ -369,6 +375,19 @@ def main(argv=None):
+             return run(args.url, args.state_dir, args.config, args.interval,
+                        args.retention_seconds, args.maintenance_interval_seconds,
+                        args.status_port)
++        if args.command in ("reconcile-codex-completed", "reconcile-codex-interrupted"):
++            state = _load_enrollment(args.state_dir)
++            registry = _registry_for_profiles(args.state_dir, args.config, state["profiles"])
++            client = PoolNodeHTTPClient(state["url"], state["node_token"])
++            try:
++                node = NodeAgent(client, args.state_dir, registry=registry)
++                reconcile = (node.reconcile_codex_completed if args.command == "reconcile-codex-completed"
++                             else node.reconcile_codex_interrupted)
++                result = reconcile(args.task_id, args.rollout_file)
++                print(json.dumps(result, ensure_ascii=False))
++                return 0 if result.get("outcome") in ("artifact_committed", "already_committed") else 2
++            finally:
++                client.close()
+         return import_manual(args.state_dir, args.config, args.task_id, args.file,
+                              args.request_sha256, args.confirm_single_original)
+     except (OSError, ValueError, RuntimeError) as exc:
+diff --git a/render_bridge/agent/provider_stats.js b/render_bridge/agent/provider_stats.js
+new file mode 100644
+index 0000000..cccc446
+--- /dev/null
++++ b/render_bridge/agent/provider_stats.js
+@@ -0,0 +1,244 @@
++"use strict";
++
++const element = id => document.getElementById(id);
++const count = value => Number.isSafeInteger(value) && value >= 0;
++const metricKeys = ["queued", "in_progress", "waiting_delivery", "needs_reconciliation",
++    "total_requests", "returned_to_sub2api", "failed", "canceled"];
++const currentKeys = metricKeys.slice(0, 4);
++const reasons = {
++    delivery_rejected: "图片交付被拒绝",
++    deadline_expired: "任务超过截止时间",
++    auth_unavailable: "Codex 账号认证不可用",
++    quota_exhausted: "Codex 额度不足",
++    codex_turn_timed_out: "已确认 Codex 执行超时",
++    codex_image_generation_failed: "已确认 Codex 生图失败",
++    usage_unavailable: "普通用量当前不可用",
++    tool_missing: "未找到 Codex",
++    version_unsupported: "CLI 版本未通过验收",
++    resource_unavailable: "本机资源不足",
++    probe_failed: "检查未通过",
++    stale: "健康报告已过期",
++    unverified: "等待可核验报告",
++    unrecorded: "原因未记录",
++};
++const statusLabels = {
++    loading: "正在读取",
++    fresh: "Bridge 统计接口可读",
++    stale: "数据已过期",
++    unavailable: "统计不可用，请检查本机配置和 404token Bridge 连接",
++};
++const shanghaiTime = new Intl.DateTimeFormat("zh-CN", {
++    timeZone: "Asia/Shanghai", dateStyle: "short", timeStyle: "medium", hourCycle: "h23",
++});
++let snapshot = null;
++let entrypoints = null;
++let lastSuccess = null;
++let readStatus = "loading";
++let pending = false;
++let pollTimer;
++
++function dateTime(value) {
++    const timestamp = Date.parse(value);
++    return Number.isFinite(timestamp) ? shanghaiTime.format(timestamp) : "—";
++}
++
++function duration(seconds) {
++    if (!count(seconds)) return "—";
++    if (seconds < 60) return seconds + " 秒";
++    const minutes = Math.floor(seconds / 60);
++    if (minutes < 60) return minutes + " 分 " + seconds % 60 + " 秒";
++    const hours = Math.floor(minutes / 60);
++    return hours + " 小时 " + minutes % 60 + " 分";
++}
++
++function renderStatus() {
++    const age = Date.now() - Date.parse(lastSuccess);
++    const stale = !(age >= 0 && age < 15000);
++    const state = readStatus === "fresh" && stale ? "stale" : readStatus;
++    const status = element("status");
++    if (status.dataset.state !== state) {
++        status.dataset.state = state;
++        status.textContent = statusLabels[state];
++    }
++    element("last-success").textContent = dateTime(lastSuccess);
++    renderReadiness(state === "fresh");
++}
++
++function renderReadiness(fresh) {
++    const service = fresh ? snapshot?.service : null;
++    const modelStatus = {unavailable: "模型入口不可用", access_rejected: "模型入口拒绝访问（401/403）",
++        rate_limited: "模型入口限流（429）"};
++    for (const [key, label] of [["facade", "Provider 入口"], ["sub2api", "Sub2API 入口"]]) {
++        const probe = entrypoints?.[key];
++        const age = Date.now() - Date.parse(probe?.sampled_at);
++        const current = age >= 0 && age < 15000;
++        let answer = "状态未知";
++        if (probe?.status === "unconfigured") {
++            answer = "未配置只读探测";
++        } else if (probe?.status === "unavailable" && probe.sampled_at === null) {
++            answer = "本机探测配置不可用";
++        } else if (probe?.status === "available" && current) {
++            answer = probe.model_visible === true ? "模型列表可读，包含 gpt-image-2" :
++                "模型列表可读，未返回 gpt-image-2";
++        } else if (current) {
++            answer = modelStatus[probe.status] ?? answer;
++        }
++        element("entry-" + key).textContent = label + " · " + answer;
++    }
++    const admission = service?.admission_enabled === true ? "已启用" :
++        service?.admission_enabled === false ? "已暂停" : "未知";
++    element("bridge-admission").textContent = "Bridge 接单开关 · " + admission;
++    const states = {available: "在线 / 心跳正常", busy: "在线 / 通道忙碌",
++        attention: "在线 / 需要处理", offline: "离线", unknown: "未知"};
++    const heartbeat = count(service?.heartbeat_age_seconds) ? " · 心跳 " +
++        duration(service.heartbeat_age_seconds) + "前" : "";
++    const slot = service?.codex_slot === "busy" ? " · 本线路有已开始任务占槽" : "";
++    const tool = service?.codex_configured === false ? " · Codex 未配置" :
++        service?.codex_advertised === false ? " · 未收到 Codex 上报" : "";
++    element("provider-worker").textContent = "本机节点 · " +
++        (states[service?.worker] ?? "未知") + heartbeat + slot + tool;
++    const health = service?.codex_health;
++    const accountFresh = health && service.worker !== "offline" && service.worker !== "unknown" &&
++        Date.parse(health.valid_until) > Date.now();
++    const account = accountFresh ? health.account : "unknown";
++    const accountText = account === "verified" ? "账号可用（有核验记录）" :
++        reasons[account] ?? "状态未知";
++    const lastFault = account === "unknown" && reasons[health?.last_account_fault];
++    const toolHealth = accountFresh && health.health === "unavailable" && health.reason_code !== account ?
++        reasons[health.reason_code] : null;
++    element("provider-account").textContent = "Codex 账号 · " + accountText +
++        (lastFault ? " · 上次确认：" + lastFault : "") +
++        (toolHealth && toolHealth !== accountText ? " · " + toolHealth : "");
++}
++
++function renderCounters() {
++    const metrics = snapshot?.metrics ?? {};
++    for (const key of metricKeys) {
++        element(key).textContent = count(metrics[key]) ? metrics[key] : "—";
++    }
++    const other = element("other");
++    other.hidden = !count(metrics.other) || metrics.other === 0;
++    other.textContent = other.hidden ? "" : " · 其他状态 " + metrics.other;
++    const complete = currentKeys.every(key => count(metrics[key]));
++    const total = currentKeys.reduce((sum, key) => sum + (metrics[key] ?? 0), 0);
++    element("current-summary").textContent = !complete ? "待完成 —" :
++        total === 0 ? "当前没有待完成任务" : "待完成 " + total + " 项";
++    const activity = snapshot?.activity;
++    element("queued-age").textContent = "最久 " + duration(activity?.oldest_queued_seconds);
++    element("running-age").textContent = "最久 " + duration(activity?.oldest_in_progress_seconds);
++    element("activity-note").hidden = !snapshot || Boolean(activity);
++    element("binding").textContent = snapshot?.binding_id ?? "";
++    element("tracking-since").textContent = snapshot && !snapshot.tracking_since ?
++        "暂无记录" : dateTime(snapshot?.tracking_since);
++}
++
++function chartCell(value, maximum, style) {
++    const cell = document.createElement("td");
++    const bar = document.createElement("div");
++    bar.className = "bar " + style;
++    const meter = document.createElement("meter");
++    meter.max = maximum;
++    meter.value = value;
++    meter.setAttribute("aria-hidden", "true");
++    const number = document.createElement("span");
++    number.textContent = value;
++    bar.append(meter, number);
++    cell.append(bar);
++    return cell;
++}
++
++function renderReasons(days) {
++    const counts = new Map();
++    for (const day of days) {
++        for (const [key, value] of Object.entries(day.failure_reasons ?? {})) {
++            if (count(value) && value > 0 && Object.hasOwn(reasons, key)) {
++                counts.set(key, (counts.get(key) ?? 0) + value);
++            }
++        }
++    }
++    const rows = [...counts].sort((a, b) => b[1] - a[1]);
++    const list = element("reasons");
++    list.replaceChildren();
++    for (const [key, value] of rows) {
++        const term = document.createElement("dt");
++        const total = document.createElement("dd");
++        term.textContent = reasons[key];
++        total.textContent = value;
++        list.append(term, total);
++    }
++    const message = element("failure-message");
++    message.hidden = rows.length > 0;
++    message.textContent = "所选范围内无确认失败。";
++}
++
++function renderHistory() {
++    const range = Number(element("range").value);
++    const days = snapshot?.history?.days;
++    const selected = Array.isArray(days) ? days.slice(-range) : [];
++    const chart = element("chart");
++    const message = element("history-message");
++    chart.hidden = selected.length === 0;
++    element("failures").hidden = chart.hidden;
++    message.hidden = !chart.hidden;
++    if (!snapshot) {
++        message.textContent = readStatus === "loading" ? "正在读取历史统计。" : "暂无可读取的历史数据。";
++    } else if (!Array.isArray(days)) {
++        message.textContent = "历史与失败原因等待统计服务更新。";
++    } else if (selected.length === 0) {
++        message.textContent = "尚无可统计的历史记录。";
++    }
++    element("coverage").textContent = "按北京时间接收日归组，结果会随任务完成更新。" +
++        (selected.length > 0 && selected.length < range ? " 首次记录以前的日期无历史。" : "");
++    if (chart.hidden) return;
++
++    const top = chart.scrollTop;
++    const left = chart.scrollLeft;
++    const maximum = Math.max(1, ...selected.map(day => day.received));
++    const rows = selected.map(day => {
++        const row = document.createElement("tr");
++        const date = document.createElement("th");
++        date.scope = "row";
++        date.textContent = day.date;
++        row.append(date, chartCell(day.received, maximum, ""),
++            chartCell(day.returned, maximum, "success"), chartCell(day.failed, maximum, "failure"));
++        return row;
++    });
++    element("days").replaceChildren(...rows);
++    chart.scrollTop = top;
++    chart.scrollLeft = left;
++    renderReasons(selected);
++}
++
++async function refresh() {
++    if (pending) return;
++    pending = true;
++    window.clearTimeout(pollTimer);
++    element("refresh").setAttribute("aria-busy", "true");
++    try {
++        const response = await fetch("/api/provider-stats", {
++            cache: "no-store", signal: AbortSignal.timeout(12000),
++        });
++        if (!response.ok) throw new Error("Provider stats fetch failed.");
++        const result = await response.json();
++        readStatus = result.status;
++        snapshot = result.snapshot;
++        entrypoints = result.entrypoints ?? null;
++        lastSuccess = result.last_success_at;
++    } catch {
++        readStatus = snapshot ? "stale" : "unavailable";
++        entrypoints = null;
++    } finally {
++        element("refresh").removeAttribute("aria-busy");
++        pending = false;
++        pollTimer = window.setTimeout(refresh, 5000);
++    }
++    renderStatus();
++    renderCounters();
++    renderHistory();
++}
++
++element("refresh").addEventListener("click", refresh);
++element("range").addEventListener("change", renderHistory);
++window.renderBridgeRefreshProviderStats = refresh;
++window.setInterval(renderStatus, 1000);
++refresh();
+diff --git a/render_bridge/agent/provider_stats.py b/render_bridge/agent/provider_stats.py
+new file mode 100644
+index 0000000..348f2f5
+--- /dev/null
++++ b/render_bridge/agent/provider_stats.py
+@@ -0,0 +1,484 @@
++"""Independent loopback viewer for aggregate Sub2API Provider statistics."""
++from __future__ import annotations
++
++import argparse
++from concurrent.futures import Future, ThreadPoolExecutor
++from contextlib import contextmanager
++from datetime import datetime, timezone
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++import json
++from pathlib import Path
++import sys
++import threading
++from urllib.parse import urlsplit
++
++import httpx
++
++
++_MODEL_ENTRYPOINTS = ("facade", "sub2api")
++_MAX_CREDENTIAL_BYTES = 16_384
++
++
++def _is_count(value):
++    return type(value) is int and value >= 0
++
++
++def _valid_details(value):
++    if "activity" in value:
++        activity = value["activity"]
++        if not isinstance(activity, dict):
++            return False
++        for field in ("oldest_queued_seconds", "oldest_in_progress_seconds"):
++            if field not in activity or (activity[field] is not None and not _is_count(activity[field])):
++                return False
++    if "history" not in value:
++        return True
++    history = value["history"]
++    if (not isinstance(history, dict) or history.get("time_zone") != "Asia/Shanghai"
++            or history.get("basis") != "received_date"):
++        return False
++    days = history.get("days")
++    if not isinstance(days, list) or len(days) > 30:
++        return False
++    for day in days:
++        if (not isinstance(day, dict) or not isinstance(day.get("date"), str)
++                or any(not _is_count(day.get(key)) for key in ("received", "returned", "failed"))):
++            return False
++        reasons = day.get("failure_reasons")
++        if not isinstance(reasons, dict) or any(not _is_count(count) for count in reasons.values()):
++            return False
++    return True
++
++
++def _entrypoint_result(status, *, sampled=False, model_visible=None):
++    return {"status": status,
++            "sampled_at": datetime.now(timezone.utc).isoformat() if sampled else None,
++            "model_visible": model_visible}
++
++
++def _credential_path(value):
++    if not isinstance(value, str) or not value:
++        return None
++    try:
++        return Path(value).resolve()
++    except (OSError, RuntimeError, ValueError):
++        return None
++
++
++def _read_credential(path):
++    if path is None:
++        return None
++    try:
++        with path.open("rb") as stream:
++            value = stream.read(_MAX_CREDENTIAL_BYTES + 1)
++        if len(value) <= _MAX_CREDENTIAL_BYTES:
++            token = value.decode("utf-8").strip()
++            if token and all("!" <= char <= "~" for char in token):
++                return token
++    except (OSError, ValueError):
++        pass
++    return None
++
++
++def _models_url(value, stage):
++    if (not isinstance(value, str) or any(char in value for char in "?#\\")
++            or any(char.isspace() or ord(char) < 32 for char in value)):
++        return None
++    try:
++        parts = urlsplit(value)
++        paths = ("/v1/models", "/renderbridge-provider/v1/models") if stage == "facade" else ("/v1/models",)
++        if (parts.scheme == "https" and parts.hostname and parts.username is None
++                and parts.path in paths and parts.port != 0):
++            return value
++    except ValueError:
++        pass
++    return None
++
++
++def _probe_model_entrypoint(url, token):
++    try:
++        with httpx.Client(timeout=5.0, follow_redirects=False, trust_env=False) as client:
++            response = client.get(url, headers={"Authorization": "Bearer " + token})
++        if response.status_code in (401, 403):
++            return _entrypoint_result("access_rejected", sampled=True)
++        if response.status_code == 429:
++            return _entrypoint_result("rate_limited", sampled=True)
++        if response.status_code == 200:
++            payload = response.json()
++            models = payload.get("data") if isinstance(payload, dict) else None
++            if isinstance(models, list) and all(
++                isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"] for item in models
++            ):
++                return _entrypoint_result("available", sampled=True,
++                                          model_visible=any(item["id"] == "gpt-image-2" for item in models))
++    except (httpx.HTTPError, httpx.InvalidURL, ValueError):
++        pass
++    return _entrypoint_result("unavailable", sampled=True)
++
++
++class ProviderStatsClient:
++    def __init__(self, config_path):
++        self.config_path = Path(config_path)
++
++    def _read_config(self):
++        try:
++            config = json.loads(self.config_path.read_text(encoding="utf-8"))
++        except FileNotFoundError:
++            return {}
++        except (OSError, ValueError):
++            return None
++        return config if isinstance(config, dict) else None
++
++    def fetch(self):
++        config = self._read_config()
++        token_file = _credential_path(config.get("token_file")) if config is not None else None
++        return self._fetch_stats(config, _read_credential(token_file))
++
++    @staticmethod
++    def _fetch_stats(config, token):
++        base_url = config.get("base_url") if config is not None else None
++        if not isinstance(base_url, str) or token is None:
++            raise ValueError("Provider statistics are not configured.")
++        binding_id = config.get("binding_id")
++        parts = urlsplit(base_url)
++        if (parts.scheme != "https" or not parts.hostname
++                or parts.username or parts.password or parts.query or parts.fragment
++                or not isinstance(binding_id, str) or not binding_id):
++            raise ValueError("Provider statistics are not configured.")
++
++        url = base_url.rstrip("/") + "/bridge/v1/provider-stats"
++        try:
++            with httpx.Client(timeout=8.0, follow_redirects=False, trust_env=False) as client:
++                response = client.get(url, headers={"Authorization": "Bearer " + token})
++        except (httpx.HTTPError, httpx.InvalidURL):
++            raise ValueError("Provider statistics are unavailable.") from None
++        if response.status_code != 200:
++            raise ValueError("Provider statistics are unavailable.")
++        try:
++            value = response.json()
++        except ValueError:
++            raise ValueError("Provider statistics are unavailable.") from None
++        if (not isinstance(value, dict) or value.get("schema_version") != "1"
++                or value.get("binding_id") != binding_id):
++            raise ValueError("Provider statistics are unavailable.")
++        metrics = value.get("metrics")
++        if (not isinstance(metrics, dict) or "total_requests" not in metrics
++                or any(not _is_count(count) for count in metrics.values())
++                or not _valid_details(value)):
++            raise ValueError("Provider statistics are unavailable.")
++        return value
++
++    def _prepare_poll(self):
++        config = self._read_config()
++        stages = config.get("entrypoints", {}) if config is not None else None
++        paths = {"stats": _credential_path(config.get("token_file")) if config is not None else None}
++        if isinstance(stages, dict):
++            for stage in _MODEL_ENTRYPOINTS:
++                settings = stages.get(stage)
++                if isinstance(settings, dict):
++                    paths[stage] = _credential_path(settings.get("token_file"))
++        # Compare the same credential values each request will use, including across distinct files.
++        credentials = {path: _read_credential(path) for path in dict.fromkeys(paths.values()) if path is not None}
++        tokens = {role: credentials.get(path) for role, path in paths.items()}
++
++        def fetch():
++            return self._fetch_stats(config, tokens["stats"])
++
++        def probe_entrypoints(executor):
++            return self._probe_entrypoints(executor, stages, tokens)
++
++        return fetch, probe_entrypoints
++
++    @staticmethod
++    def _probe_entrypoints(executor, stages, tokens):
++        if not isinstance(stages, dict):
++            return {stage: _entrypoint_result("unavailable") for stage in _MODEL_ENTRYPOINTS}
++
++        result = {}
++        pending = {}
++        for stage in _MODEL_ENTRYPOINTS:
++            if stage not in stages:
++                result[stage] = _entrypoint_result("unconfigured")
++                continue
++            settings = stages[stage]
++            url = _models_url(settings.get("url"), stage) if isinstance(settings, dict) else None
++            token = tokens.get(stage)
++            if url is None or token is None or list(tokens.values()).count(token) != 1:
++                result[stage] = _entrypoint_result("unavailable")
++                continue
++            pending[stage] = executor.submit(_probe_model_entrypoint, url, token)
++        for stage, probe in pending.items():
++            result[stage] = probe.result()
++        return result
++
++
++class _ProviderStatsSnapshot:
++    def __init__(self, client):
++        self.client = client
++        self.lock = threading.Lock()
++        self.pending = None
++        self.snapshot = None
++        self.last_success_at = None
++
++    def _read_stats(self, fetch):
++        try:
++            self.snapshot = fetch()
++        except ValueError:
++            return "stale" if self.snapshot is not None else "unavailable"
++        self.last_success_at = datetime.now(timezone.utc).isoformat()
++        return "fresh"
++
++    def read(self):
++        with self.lock:
++            pending = self.pending
++            own_request = pending if pending is not None else Future()
++            self.pending = own_request
++        if pending is not None:
++            return pending.result()
++
++        try:
++            prepare_poll = getattr(self.client, "_prepare_poll", None)
++            if prepare_poll is None:
++                fetch, probe_entrypoints = self.client.fetch, self.client.probe_entrypoints
++            else:
++                fetch, probe_entrypoints = prepare_poll()
++            # Keep independent reads within the viewer's existing poll timeout.
++            with ThreadPoolExecutor(max_workers=3) as executor:
++                stats = executor.submit(self._read_stats, fetch)
++                entrypoints = probe_entrypoints(executor)
++                status = stats.result()
++            result = {"status": status, "last_success_at": self.last_success_at,
++                      "snapshot": self.snapshot, "entrypoints": entrypoints}
++            own_request.set_result(result)
++            return result
++        except Exception as exc:
++            own_request.set_exception(exc)
++            raise
++        finally:
++            with self.lock:
++                self.pending = None
++
++
++def render_page():
++    return """<!doctype html>
++<html lang="zh-CN"><head><meta charset="utf-8">
++<meta name="viewport" content="width=device-width,initial-scale=1">
++<title>Sub2API Provider 生图统计</title>
++<style>
++:root{color-scheme:light;--ink:#17212b;--muted:#516275;--line:#dce4ec;
++--blue:#2459b4;--green:#177352;--red:#a92d36;--amber:#82560b}
++*{box-sizing:border-box}body{font:15px/1.5 "Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;
++max-width:1160px;margin:18px auto;padding:0 20px;color:var(--ink);background:#f4f7fa}
++header,.card{background:#fff;border:1px solid var(--line);border-radius:14px;padding:16px 20px;margin:12px 0}
++.top{display:flex;justify-content:space-between;gap:10px 18px;align-items:center;flex-wrap:wrap}
++h1{font-size:24px;margin:1px 0 5px}h2{font-size:18px;margin:0 0 10px}h3{font-size:15px;margin:12px 0 6px}
++.muted{color:var(--muted);font-size:13px}.source{color:var(--blue);font-weight:650}
++.status{font-weight:650}.status[data-state=fresh]{color:var(--green)}
++.status[data-state=stale],.status[data-state=unavailable]{color:var(--amber)}
++.refresh{border:1px solid var(--line);border-radius:8px;padding:6px 12px;background:#fff;color:var(--blue);
++font:inherit;cursor:pointer}.refresh[aria-busy=true]{opacity:.65}
++.metrics{display:grid;gap:10px;grid-template-columns:repeat(4,minmax(0,1fr))}.totals{grid-template-columns:repeat(3,minmax(0,1fr))}
++.metric{background:#f7f9fc;border:1px solid #e5ebf1;border-radius:10px;padding:10px 13px;overflow-wrap:anywhere}
++.metric span,.metric small{display:block;color:var(--muted);font-size:13px}
++.metric strong{display:block;font-size:27px;line-height:1.24;font-variant-numeric:tabular-nums}
++.success strong{color:var(--green)}.failure strong{color:var(--red)}
++.active strong{color:var(--blue)}.pending strong{color:var(--amber)}
++.subline{margin:8px 0 0}.note{margin:10px 0 0;color:var(--muted);font-size:12px}
++.history-controls label{font-size:13px;color:var(--muted)}
++select{margin-left:6px;border:1px solid var(--line);border-radius:6px;background:#fff;color:var(--ink);
++font:inherit;padding:4px 7px}
++.chart{max-height:305px;overflow:auto;margin:8px 0}
++.chart table{border-collapse:collapse;width:100%;min-width:450px;text-align:left;font-size:13px}
++.chart th,.chart td{padding:6px 8px;border-bottom:1px solid var(--line)}
++.chart thead th{background:#f4f7fa;position:sticky;top:0}.chart tbody th{font-weight:600;white-space:nowrap}
++.chart td{min-width:94px;font-variant-numeric:tabular-nums}
++.bar{display:flex;align-items:center;gap:6px}.bar span{min-width:2ch;flex:none}
++meter{flex:1;width:100%;height:.9em;min-width:0}
++meter::-webkit-meter-optimum-value{background:var(--blue)}
++.success meter::-webkit-meter-optimum-value{background:var(--green)}
++.failure meter::-webkit-meter-optimum-value{background:var(--red)}
++.reasons{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 16px;margin:6px 0;max-width:380px}
++.reasons dd{margin:0;font-variant-numeric:tabular-nums}
++@media(max-width:1000px){.metrics:not(.totals){grid-template-columns:repeat(2,minmax(0,1fr))}}
++@media(max-width:660px){body{margin:8px auto;padding:0 9px}header,.card{padding:12px}
++.metric{padding:8px}.metric strong{font-size:23px}}
++</style></head><body>
++<header>
++  <div class="top"><div><div class="source">404token · gpt-image-2</div><h1>Sub2API 生图服务统计</h1></div>
++    <button type="button" id="refresh" class="refresh">立即刷新</button></div>
++  <div class="top"><div><span id="status" class="status" role="status">正在读取</span>
++    <span class="muted"> · 最后成功刷新 <time id="last-success">—</time></span></div>
++    <span id="binding" class="muted"></span></div>
++</header>
++<main>
++  <section class="card" aria-labelledby="readiness-title"><h2 id="readiness-title">线路与账号</h2>
++    <p id="entry-facade"></p><p id="entry-sub2api"></p><p id="bridge-admission"></p>
++    <p id="provider-worker"></p><p id="provider-account"></p>
++  </section>
++  <section class="card" aria-labelledby="current-title">
++    <div class="top"><h2 id="current-title">当前任务</h2><span id="current-summary" class="muted">待完成 —</span></div>
++    <div class="metrics">
++      <div class="metric"><span>排队中</span><strong id="queued">—</strong><small id="queued-age">最久 —</small></div>
++      <div class="metric active"><span>执行中</span><strong id="in_progress">—</strong><small id="running-age">最久 —</small></div>
++      <div class="metric pending"><span>等待回传</span><strong id="waiting_delivery">—</strong></div>
++      <div class="metric pending"><span>结果待确认</span><strong id="needs_reconciliation">—</strong></div>
++    </div>
++    <p id="activity-note" class="note" hidden>时长等待统计服务更新。</p>
++  </section>
++  <section class="card" aria-labelledby="total-title">
++    <h2 id="total-title">累计服务</h2>
++    <div class="metrics totals">
++      <div class="metric"><span>已接收请求</span><strong id="total_requests">—</strong></div>
++      <div class="metric success"><span>已返回图片</span><strong id="returned_to_sub2api">—</strong></div>
++      <div class="metric failure"><span>确认失败</span><strong id="failed">—</strong></div>
++    </div>
++    <p class="muted subline">已取消 <span id="canceled">—</span><span id="other" hidden></span>
++      · 首次记录 <time id="tracking-since">—</time></p>
++    <p class="note">统计此 Provider 在 RenderBridge 建单的请求。已返回按完整图片响应的持久化回执计数，每次一张。确认失败包含过期及回执拒绝。</p>
++  </section>
++  <section class="card" aria-labelledby="history-title">
++    <div class="top history-controls"><h2 id="history-title">按接收日看处理结果</h2>
++      <label for="range">范围<select id="range"><option value="1">今天</option>
++        <option value="7" selected>近 7 天</option><option value="30">近 30 天</option></select></label></div>
++    <p id="coverage" class="note">按北京时间接收日归组，结果会随任务完成更新。</p>
++    <p id="history-message" class="muted">正在读取历史统计。</p>
++    <div id="chart" class="chart" tabindex="0" aria-label="按天统计" hidden>
++      <table><thead><tr><th scope="col">接收日期</th><th scope="col">接收</th>
++        <th scope="col">这些请求已返回</th><th scope="col">这些请求已失败</th></tr></thead>
++        <tbody id="days"></tbody></table>
++    </div>
++    <div id="failures" hidden><h3>失败原因</h3><p id="failure-message" class="muted"></p>
++      <dl id="reasons" class="reasons"></dl></div>
++  </section>
++</main>
++<script src="/provider-stats.js" defer></script>
++</body></html>"""
++
++
++class _ProviderStatsServer(ThreadingHTTPServer):
++    daemon_threads = True
++    allow_reuse_address = False
++
++
++def start_provider_stats_server(client, port=8767):
++    if type(port) is not int or not 0 <= port <= 65535:
++        raise ValueError("Provider statistics port must be between 0 and 65535")
++    script = Path(__file__).with_name("provider_stats.js").read_bytes()
++    page = render_page().encode("utf-8")
++    snapshots = _ProviderStatsSnapshot(client)
++
++    class Handler(BaseHTTPRequestHandler):
++        server_version = ""
++        sys_version = ""
++
++        def log_message(self, format, *args):
++            return
++
++        def do_GET(self):
++            expected_host = f"127.0.0.1:{self.server.server_port}"
++            if self.headers.get("Host", "").lower() != expected_host:
++                self.send_error(403)
++                return
++            path = urlsplit(self.path)
++            if path.query or path.fragment:
++                self.send_error(404)
++                return
++            if path.path in {"/", "/index.html"}:
++                body = page
++                content_type = "text/html; charset=utf-8"
++            elif path.path == "/provider-stats.js":
++                body = script
++                content_type = "text/javascript; charset=utf-8"
++            elif path.path == "/api/provider-stats":
++                body = json.dumps(snapshots.read()).encode("utf-8")
++                content_type = "application/json; charset=utf-8"
++            else:
++                self.send_error(404)
++                return
++            self.send_response(200)
++            self.send_header("Content-Type", content_type)
++            self.send_header("Content-Length", str(len(body)))
++            self.send_header("Cache-Control", "no-store")
++            self.send_header("X-Content-Type-Options", "nosniff")
++            self.send_header("Content-Security-Policy",
++                             "default-src 'none'; script-src 'self'; connect-src 'self'; "
++                             "style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'")
++            self.end_headers()
++            self.wfile.write(body)
++
++    server = _ProviderStatsServer(("127.0.0.1", port), Handler)
++    thread = threading.Thread(target=server.serve_forever, name="provider-stats-viewer", daemon=True)
++    thread.start()
++    return server, thread, f"http://127.0.0.1:{server.server_port}/"
++
++
++def stop_provider_stats_server(server, thread):
++    if server is not None:
++        server.shutdown()
++        server.server_close()
++    if thread is not None:
++        thread.join(timeout=2)
++
++
++@contextmanager
++def _owner_wait(owner_pid):
++    """Tie an EXE-started viewer to the lifetime of that specific Windows process."""
++    if owner_pid is None:
++        yield None
++        return
++
++    import ctypes
++    from ctypes import wintypes
++
++    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
++    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
++    kernel.OpenProcess.restype = wintypes.HANDLE
++    kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
++    kernel.WaitForSingleObject.restype = wintypes.DWORD
++    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
++    kernel.CloseHandle.restype = wintypes.BOOL
++    synchronize = 0x00100000
++    owner = kernel.OpenProcess(synchronize, False, owner_pid)
++    if not owner:
++        raise ctypes.WinError(ctypes.get_last_error())
++
++    def wait(milliseconds):
++        result = kernel.WaitForSingleObject(owner, milliseconds)
++        if result == 0:
++            return True
++        if result == 258:  # WAIT_TIMEOUT
++            return False
++        raise ctypes.WinError(ctypes.get_last_error())
++
++    try:
++        yield wait
++    finally:
++        kernel.CloseHandle(owner)
++
++
++def main(argv=None):
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--config", type=Path, required=True)
++    parser.add_argument("--port", type=int, default=8767)
++    parser.add_argument("--owner-pid", type=int, help="Windows manager that started this viewer")
++    args = parser.parse_args(argv)
++    if args.owner_pid is not None and (sys.platform != "win32" or args.owner_pid <= 0):
++        parser.error("--owner-pid requires a positive Windows process ID")
++    with _owner_wait(args.owner_pid) as wait:
++        if wait is not None and wait(0):
++            return 0
++        server, thread, _url = start_provider_stats_server(
++            ProviderStatsClient(args.config), args.port)
++        try:
++            if wait is None:
++                thread.join()
++            else:
++                wait(0xFFFFFFFF)  # INFINITE
++        except KeyboardInterrupt:
++            pass
++        finally:
++            stop_provider_stats_server(server, thread)
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/render_bridge/agent/registry.py b/render_bridge/agent/registry.py
+index 01a1bf8..eef3dfc 100644
+--- a/render_bridge/agent/registry.py
++++ b/render_bridge/agent/registry.py
+@@ -9,11 +9,13 @@ from .config import AgentConfig
+ 
+ 
+ class ExecutorRegistry:
+-    def __init__(self, executors, *, health_reporting_enabled=False, health_revalidation_generation=0, account_health_probe_enabled=False):
++    def __init__(self, executors, *, health_reporting_enabled=False, health_revalidation_generation=0,
++                 account_health_probe_enabled=False, codex_channel=None):
+         self.executors = dict(executors)
+         self.health_reporting_enabled = health_reporting_enabled
+         self.health_revalidation_generation = health_revalidation_generation
+         self.account_health_probe_enabled = account_health_probe_enabled
++        self.codex_channel = codex_channel
+         for name in self.executors:
+             get_profile(name)
+ 
+@@ -34,4 +36,5 @@ class ExecutorRegistry:
+                 executors[name] = MidjourneyManualExecutor(root)
+         return cls(executors, health_reporting_enabled=config.health_reporting_enabled,
+                    health_revalidation_generation=config.health_revalidation_generation,
+-                   account_health_probe_enabled=config.account_health_probe_enabled)
++                   account_health_probe_enabled=config.account_health_probe_enabled,
++                   codex_channel=config.codex_channel)
+diff --git a/render_bridge/agent/runner.py b/render_bridge/agent/runner.py
+index b55666f..720917c 100644
+--- a/render_bridge/agent/runner.py
++++ b/render_bridge/agent/runner.py
+@@ -9,6 +9,7 @@ import shutil
+ from datetime import datetime, timezone
+ 
+ from .client import NodeHTTPError
++from .codex_channel import CodexChannel
+ from .journal import AgentJournal, InstanceLock
+ from .maintenance import _owned_file
+ from render_bridge.domain import MAX_INPUT_BYTES
+@@ -18,6 +19,11 @@ from render_bridge.image_options import validate_image_request, requested_output
+ from .registry import ExecutorRegistry
+ 
+ _KEY = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$')
++_PRESTART_ASSIGNMENT_RELEASES = (
++    ('released', 'workspace_left'), ('released', 'lease_expired'),
++    ('released', 'membership_or_node_inactive'), ('released', 'task_terminal'),
++    ('expired', 'task_terminal'),
++)
+ _SAFE_UPLOAD_ERROR_CODES = frozenset({
+     'claim_expired', 'stale_claim', 'upload_only_claim_required',
+     'upload_only_identity_mismatch', 'task_expired', 'task_not_executable',
+@@ -54,25 +60,31 @@ class NodeAgent:
+         self._active = False
+         self._worker_running = False
+         self._current_attempt = None
++        self._current_assignment = None
+         self.profile = profile
+         self.registry = registry or ExecutorRegistry.from_config(self.journal.root / 'executors')
++        self.codex_channel = (CodexChannel(self.registry.codex_channel, self.journal.root)
++                              if self.registry.codex_channel is not None
++                              and self.registry.get('codex-image') is not None else None)
+         from .health import ProfileHealthReporter
+         self.health_reporter = ProfileHealthReporter(self.journal, self.registry) if self.registry.health_reporting_enabled else None
+ 
+-    def execute_task(self, task_id, executor=None):
++    def execute_task(self, task_id, executor=None, *, from_pull_offer=False):
+         if not isinstance(task_id, str) or not _KEY.fullmatch(task_id):
+             raise ValueError('Invalid task identifier')
+         with InstanceLock(self.journal.root / 'agent.lock'):
+             self._retry_terminal_reports()
+             self._active = True
+             self._current_attempt = None
++            self._current_assignment = None
+             try:
+                 self.heartbeat()
+-                result = self._execute(task_id, executor)
++                result = self._execute(task_id, executor, from_pull_offer=from_pull_offer)
+                 if result.get('outcome') in ('needs_attention', 'execution_unknown') and self._current_attempt and hasattr(self.client, 'attention'):
+                     code = result.get('code', 'execution_requires_reconciliation')
++                    current = self._current_assignment if result['outcome'] == 'needs_attention' else None
+                     result['attention_reported'] = self._report_attention(
+-                        task_id, self._current_attempt, code)
++                        task_id, self._current_attempt, code, current_assignment=current)
+                 return result
+             finally:
+                 self._active = False
+@@ -83,6 +95,8 @@ class NodeAgent:
+         if not self._active:
+             try:
+                 with InstanceLock(self.journal.root / 'agent.lock'):
++                    if self.codex_channel is not None and self._worker_running:
++                        self._reconcile_prestart_assignment()
+                     self._retry_terminal_reports()
+             except (OSError, RuntimeError):
+                 pass  # Another task owns the instance lock; it reconciles first.
+@@ -94,6 +108,8 @@ class NodeAgent:
+             state = ('busy' if self._active
+                      else 'attention' if unresolved or not profiles
+                      else 'available' if self._worker_running and profiles else 'attention')
++            if state == 'available' and self.codex_channel is not None and self.codex_channel.has_armed():
++                state = 'busy'
+             if self.health_reporter is None:
+                 self.client.heartbeat(state, profiles)
+             else:
+@@ -103,15 +119,33 @@ class NodeAgent:
+             return False
+ 
+ 
+-    def _execute(self, task_id, executor):
+-        task = self.client.task(task_id)
++    def _execute(self, task_id, executor, *, from_pull_offer=False):
++        record = self.journal.get(task_id)
++        if record:
++            self._reset_unarmed_start(record)
++        original = self._unstarted_assignment_id(record)
++        if original is not None:
++            task = self._read_original_assignment(record, original)
++            if task is None:
++                self._current_attempt = record['attempt_id']
++                return {'outcome': 'execution_unknown', 'task_id': task_id}
++        else:
++            task = self.client.task(task_id)
+         attempt_id = task['attempt_id']
+         self._current_attempt = attempt_id
++        self._current_assignment = task.get('assignment_id')
+         if not isinstance(attempt_id, str) or not _KEY.fullmatch(attempt_id):
+             raise ValueError('Invalid attempt identifier')
+-        record = self.journal.get(task_id)
+         if record and record['attempt_id'] != attempt_id:
+             raise ValueError('Server changed the task attempt')
++        task_profile = (task.get('request') or {}).get('execution_profile_id')
++        journal_profile = (record or {}).get('profile_id')
++        channel = self.codex_channel if 'codex-image' in (task_profile, journal_profile) else None
++        if channel is not None and (task.get('remote_task_id') != task_id
++                                    or task_profile not in (None, 'codex-image')):
++            raise ValueError('Bridge task does not match the local Codex task')
++        if original is not None and self._release_unstarted_assignment(record, task):
++            return {'outcome': 'assignment_expired', 'task_id': task_id}
+         if task.get('receipt_id'):
+             record = record or {'task_id': task_id, 'attempt_id': attempt_id}
+             record.update(state='complete', receipt_id=task['receipt_id'])
+@@ -123,6 +157,11 @@ class NodeAgent:
+             return self._report_terminal_failure(record)
+         if record and record['state'] == 'terminal_failed':
+             return {'outcome': 'terminal_failed', 'task_id': task_id}
++        if channel is not None and record:
++            if task_profile is None and task.get('assignment_state') in ('released', 'expired'):
++                outcome = ('execution_unknown' if record['state'] in ('start_requested', 'execution_unknown')
++                           else 'not_executable')
++                return {'outcome': outcome, 'task_id': task_id}
+         if task['state'] == 'cancel_requested':
+             if record and record['state'] == 'artifact_ready':
+                 return self._confirm_cancelled_completion(record)
+@@ -130,6 +169,8 @@ class NodeAgent:
+         if task['state'] in ('canceled', 'failed', 'expired'):
+             if record and record['state'] == 'artifact_ready':
+                 record['state'] = task['state']
++                if channel is not None:
++                    record['channel_terminal_confirmed'] = True
+                 self.journal.save(record)
+             return {'outcome': 'not_executable', 'task_id': task_id}
+         profile_id = task['request']['execution_profile_id']
+@@ -191,16 +232,37 @@ class NodeAgent:
+         if profile.execution_mode == 'automatic' and self.journal.occupied_by_other(task_id):
+             return {'outcome': 'physical_slot_busy', 'task_id': task_id}
+         if task['state'] in ('running', 'execution_unknown', 'uploading') and not record:
++            if from_pull_offer:
++                # A read-only offer can become stale while another worker starts it.
++                return {'outcome': 'offer_already_started', 'task_id': task_id}
+             # Missing local evidence cannot authorize another physical execution.
+             return {'outcome': 'execution_unknown', 'task_id': task_id}
+-        if task['state'] in ('canceled', 'failed', 'expired'):
+-            return {'outcome': 'not_executable', 'task_id': task_id}
++        if channel is None:
++            return self._start_new_attempt(task_id, task, profile, executor,
++                                           from_pull_offer=from_pull_offer)
++        ticket = channel.join(task_id, attempt_id)
++        if ticket is None:
++            return {'outcome': 'physical_slot_busy', 'task_id': task_id}
++        with channel.prepare(ticket) as preparing:
++            if not preparing:
++                return {'outcome': 'physical_slot_busy', 'task_id': task_id}
++            return self._start_new_attempt(task_id, task, profile, executor, channel=channel, ticket=ticket)
++
++    def _start_new_attempt(self, task_id, task, profile, executor, *, channel=None, ticket=None,
++                           from_pull_offer=False):
++        attempt_id = task['attempt_id']
++        profile_id = profile.id
+         claim = self.client.claim(task_id, 'execute')
+         if claim['attempt_id'] != attempt_id:
+             raise ValueError('Claim does not match task attempt')
+         record = {'task_id': task_id, 'attempt_id': attempt_id,
+                   'claim_id': claim['claim_id'], 'claim_expires_at': claim.get('expires_at'),
+                   'state': 'prepared'}
++        assignment_id = task.get('assignment_id')
++        if isinstance(assignment_id, str) and assignment_id:
++            record['assignment_id'] = assignment_id
++        if channel is not None:
++            record['channel_start_ticket'] = ticket
+         work = self.journal.root / 'attempts' / task_id / attempt_id
+         work.mkdir(parents=True, exist_ok=True)
+         references = []
+@@ -237,20 +299,37 @@ class NodeAgent:
+         # Persist before crossing the execution boundary. An interrupted response
+         # can never cause this attempt to automatically execute again.
+         record['state'] = 'start_requested'
+-        self.journal.save(record)
++        if channel is None:
++            self.journal.save(record)
++        elif not channel.arm(ticket, lambda token: self.journal.save(dict(record, channel_start_token=token))):
++            return {'outcome': 'physical_slot_busy', 'task_id': task_id}
+         try:
+             grant = self.client.start(task_id, claim['claim_id'])
+         except NodeHTTPError as exc:
+-            if exc.code in ('physical_slot_busy', 'task_not_executable', 'task_expired', 'claim_expired'):
++            if (exc.code in ('physical_slot_busy', 'task_not_executable', 'task_expired', 'claim_expired')
++                    and (channel is None or exc.status == 409)):
+                 record['state'] = 'prepared'
++                if channel is not None:
++                    record['channel_rejected_ticket'] = ticket
+                 self.journal.save(record)
+                 return {'outcome': exc.code, 'task_id': task_id}
++            if channel is not None and exc.status == 409 and exc.code == 'assignment_expired':
++                if self._recheck_assignment_release(record):
++                    return {'outcome': exc.code, 'task_id': task_id}
+             self._unknown(record)
+             return {'outcome': 'execution_unknown', 'task_id': task_id}
+         except Exception:
+             self._unknown(record)
+             return {'outcome': 'execution_unknown', 'task_id': task_id}
+         if grant.get('may_execute') is not True or grant.get('attempt_id') != attempt_id:
++            if (grant.get('may_execute') is False and grant.get('attempt_id') == attempt_id
++                    and isinstance(grant.get('start_grant_id'), str) and grant['start_grant_id']):
++                if from_pull_offer:
++                    record['state'] = 'prepared'
++                    self.journal.save(record)
++                    return {'outcome': 'offer_already_started', 'task_id': task_id}
++                if channel is not None:
++                    record['channel_prior_grant_seen'] = True
+             self._unknown(record)
+             return {'outcome': 'execution_unknown', 'task_id': task_id}
+         if profile_id == 'codex-image':
+@@ -275,6 +354,68 @@ class NodeAgent:
+             return {'outcome': 'execution_unknown', 'task_id': task_id}
+         return self._upload(record)
+ 
++    def _reset_unarmed_start(self, record):
++        token = record.get('channel_start_token')
++        if (self.codex_channel is None or record['state'] != 'start_requested'
++                or record.get('start_grant_id') or not isinstance(token, str) or not token):
++            return False
++
++        def persist_reset():
++            record['state'] = 'prepared'
++            record.pop('channel_start_token')
++            self.journal.save(record)
++
++        return self.codex_channel.reset_unarmed(record['task_id'], record['attempt_id'], token, persist_reset)
++
++    def _unstarted_assignment_id(self, record):
++        if (self.codex_channel is None or not record
++                or record['state'] not in ('start_requested', 'execution_unknown')
++                or record.get('profile_id') != 'codex-image'
++                or record.get('start_grant_id') or record.get('channel_prior_grant_seen') is True):
++            return None
++        assignment_id = record.get('assignment_id')
++        ticket = record.get('channel_start_ticket')
++        if type(ticket) is int and ticket > 0 and isinstance(assignment_id, str) and assignment_id:
++            return assignment_id
++        return None
++
++    def _read_original_assignment(self, record, assignment_id):
++        try:
++            task = self.client.task_for_assignment(record['task_id'], assignment_id)
++        except Exception:
++            return None  # The next recovery pass can retry this one read.
++        if (isinstance(task, dict) and task.get('assignment_id') == assignment_id
++                and task.get('remote_task_id') == record['task_id']
++                and task.get('attempt_id') == record['attempt_id']):
++            return task
++        return None
++
++    def _recheck_assignment_release(self, record):
++        assignment_id = self._unstarted_assignment_id(record)
++        return assignment_id is not None and self._release_unstarted_assignment(
++            record, self._read_original_assignment(record, assignment_id))
++
++    def _release_unstarted_assignment(self, record, task):
++        # These pool release transitions require an unstarted automatic attempt.
++        assignment_id = self._unstarted_assignment_id(record)
++        if (not isinstance(task, dict) or assignment_id is None
++                or task.get('assignment_id') != assignment_id
++                or task.get('remote_task_id') != record['task_id']
++                or task.get('attempt_id') != record['attempt_id']
++                or (task.get('assignment_state'), task.get('release_reason')) not in _PRESTART_ASSIGNMENT_RELEASES):
++            return False
++        record.update(state='prepared', channel_rejected_ticket=record['channel_start_ticket'])
++        self.journal.save(record)
++        return True
++
++    def _reconcile_prestart_assignment(self):
++        # A live channel authorizes only one new start at a time. Limit an
++        # idle heartbeat to one short exact GET and a matching journal update.
++        for record in self.journal.terminal_recovery_records():
++            if self._unstarted_assignment_id(record) is not None:
++                self._recheck_assignment_release(record)
++                break
++
+     def _save_artifact(self, record, artifact, profile):
+         content = Path(artifact.path).read_bytes()
+         if not 0 < len(content) <= profile.max_output_bytes:
+@@ -447,6 +588,8 @@ class NodeAgent:
+             record = self.journal.get(task_id)
+             if not record or record.get('attempt_id') != task.get('attempt_id'):
+                 raise ValueError('Matching exported local attempt required')
++            if self.codex_channel is not None and task.get('remote_task_id') != task_id:
++                raise ValueError('Bridge task does not match the local Codex task')
+             if task.get('receipt_id'):
+                 record.update(state='complete', receipt_id=task['receipt_id'])
+                 self.journal.save(record)
+@@ -555,13 +698,27 @@ class NodeAgent:
+ 
+     def _save_terminal_failure(self, record, result):
+         evidence = result.details['terminal_failure']
+-        state = ('timeout_report_pending' if evidence.get('reason_code') == 'codex_turn_timed_out'
+-                 else 'failure_report_pending')
+-        record.update(state=state, terminal_failure=evidence)
++        timeout = evidence.get('reason_code') == 'codex_turn_timed_out'
++        if timeout and self.codex_channel is not None:
++            record['terminal_failure'] = evidence
++            return self._hold_channel_timeout(record)
++        record.update(state='timeout_report_pending' if timeout else 'failure_report_pending',
++                      terminal_failure=evidence)
+         self.journal.save(record)
+         return self._report_terminal_failure(record)
+ 
++    def _hold_channel_timeout(self, record):
++        if record['state'] != 'execution_unknown':
++            record['attention_code'] = 'codex_execution_requires_reconciliation'
++            self._unknown(record)
++        return {'outcome': 'execution_unknown', 'code': 'codex_execution_requires_reconciliation',
++                'task_id': record['task_id']}
++
+     def _report_terminal_failure(self, record):
++        if self.codex_channel is not None and (
++                record['state'] == 'timeout_report_pending'
++                or (record.get('terminal_failure') or {}).get('reason_code') == 'codex_turn_timed_out'):
++            return self._hold_channel_timeout(record)
+         try:
+             confirmation = self.client.terminal_failure(record['task_id'], record['attempt_id'], record['terminal_failure'])
+             if (confirmation.get('status') != 'failed' or confirmation.get('task_id') != record['task_id']
+@@ -571,6 +728,8 @@ class NodeAgent:
+                     or not confirmation['terminal_failure_ref']):
+                 raise ValueError('Terminal confirmation binding mismatch')
+             record.update(state='terminal_failed', terminal_failure_ref=confirmation['terminal_failure_ref'])
++            if self.codex_channel is not None:
++                record['channel_terminal_failure_confirmed'] = True
+             self.journal.save(record)
+             return {'outcome': 'terminal_failed', 'task_id': record['task_id']}
+         except Exception:
+@@ -584,6 +743,8 @@ class NodeAgent:
+                     or confirmation.get('attempt_id') != record['attempt_id']):
+                 raise ValueError('Cancellation confirmation binding mismatch')
+             record.update(state='canceled')
++            if self.codex_channel is not None and record.get('profile_id') == 'codex-image':
++                record['channel_terminal_confirmed'] = True
+             record.pop('cancel_completion_pending', None)
+             self.journal.save(record)
+             return {'outcome': 'cancel_completed', 'task_id': record['task_id']}
+@@ -598,6 +759,8 @@ class NodeAgent:
+         # open a turn, or release a genuinely unknown execution from health alone.
+         for record in self.journal.terminal_recovery_records():
+             try:
++                if self._reset_unarmed_start(record):
++                    continue
+                 if record['state'] in ('failure_report_pending', 'timeout_report_pending'):
+                     self._report_terminal_failure(record)
+                     continue
+@@ -615,18 +778,31 @@ class NodeAgent:
+             except Exception:
+                 pass  # Incomplete local evidence remains occupied and unknown.
+ 
+-    def _report_attention(self, task_id, attempt_id, code):
++    def _report_attention(self, task_id, attempt_id, code, *, current_assignment=None):
+         from render_bridge.readiness import ATTENTION_MESSAGES
++        record = self.journal.get(task_id)
++        if record and record.get('attempt_id') != attempt_id:
++            return False
++        assignment = (record or {}).get('assignment_id')
++        if not record or record['state'] == 'prepared':
++            assignment = current_assignment or assignment
+         if code not in ATTENTION_MESSAGES:
+             code = 'execution_requires_reconciliation'
+         try:
+-            self.client.attention(task_id, attempt_id, code)
++            scoped_attention = getattr(self.client, 'attention_for_assignment', None)
++            if scoped_attention is not None:
++                if not isinstance(assignment, str) or not assignment:
++                    return False
++                scoped_attention(assignment, attempt_id, code)
++            elif assignment is None:
++                self.client.attention(task_id, attempt_id, code)
++            else:
++                return False
+         except Exception:
+             reported = False
+         else:
+             reported = True
+-        record = self.journal.get(task_id)
+-        if record and record.get('attempt_id') == attempt_id and record.get('state') == 'execution_unknown':
++        if record and record.get('state') == 'execution_unknown':
+             record.update(attention_code=code, attention_reported=reported)
+             try:
+                 self.journal.save(record)
+@@ -640,7 +816,13 @@ class NodeAgent:
+         record.setdefault('attention_reported', False)
+         self.journal.save(record)
+         try:
+-            self.client.unknown(record['task_id'], record['claim_id'])
++            assignment = record.get('assignment_id')
++            scoped_unknown = getattr(self.client, 'unknown_for_assignment', None)
++            if scoped_unknown is not None:
++                if isinstance(assignment, str) and assignment:
++                    scoped_unknown(assignment, record['claim_id'])
++            elif assignment is None:
++                self.client.unknown(record['task_id'], record['claim_id'])
+         except Exception:
+             pass  # Local latch remains authoritative for preventing a rerun.
+ 
+diff --git a/render_bridge/api.py b/render_bridge/api.py
+index e050aea..1aea122 100644
+--- a/render_bridge/api.py
++++ b/render_bridge/api.py
+@@ -25,7 +25,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
+ from pydantic import BaseModel, ValidationError
+ from starlette.exceptions import HTTPException
+ 
+-from .domain import MAX_INPUT_BYTES, BridgeStore, DomainError, SourceScope
++from .domain import MAX_INPUT_BYTES, BridgeStore, DomainError, ProviderStatsScope, SourceScope
+ from .schemas import InputCreate, ReceiptAck, TaskCreate, WithdrawalRequest
+ 
+ 
+@@ -128,6 +128,7 @@ def create_app(
+     max_upload_bytes: int = MAX_INPUT_BYTES,
+     node_tokens=None,
+     dispatch_tokens=None,
++    provider_stats_tokens=None,
+     shared_pool_enabled: bool = False,
+     control_token: str | None = None,
+     reward_read_token: str | None = None,
+@@ -145,6 +146,18 @@ def create_app(
+             or not isinstance(scope, SourceScope)
+         ):
+             raise ValueError("Invalid source authentication configuration.")
++    if provider_stats_tokens is not None:
++        if not isinstance(provider_stats_tokens, Mapping) or not provider_stats_tokens:
++            raise ValueError("Provider-stats authentication must be an explicit non-empty map.")
++        for token, identity in provider_stats_tokens.items():
++            if (not isinstance(token, str) or len(token) > 4096 or not _TOKEN.fullmatch(token)
++                    or not isinstance(identity, ProviderStatsScope)
++                    or not isinstance(identity.source_scope, SourceScope)
++                    or not isinstance(identity.binding_id, str)
++                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}", identity.binding_id)):
++                raise ValueError("Invalid provider-stats authentication configuration.")
++        if set(source_tokens) & set(provider_stats_tokens):
++            raise ValueError("Provider-stats and source credentials must differ.")
+     for limit, maximum in (
+         (max_json_bytes, 1_048_576),
+         (max_upload_bytes, MAX_INPUT_BYTES),
+@@ -166,10 +179,12 @@ def create_app(
+             raise ValueError("An explicit control token is required in shared-pool mode")
+         if store_concurrency < 2:
+             raise ValueError("Shared-pool mode requires bounded store_concurrency >= 2")
+-        if control_token in source_tokens or control_token in (node_tokens or {}) or control_token in (dispatch_tokens or {}):
++        if (control_token in source_tokens or control_token in (node_tokens or {})
++                or control_token in (dispatch_tokens or {}) or control_token in (provider_stats_tokens or {})):
+             raise ValueError("Control credential must be distinct")
+     # Snapshot configuration: a caller cannot accidentally mutate auth mid-read.
+     tokens = MappingProxyType(dict(source_tokens))
++    provider_stats = MappingProxyType(dict(provider_stats_tokens or {}))
+     # A single admitted store operation runs off the event loop. The nonblocking
+     # gate rejects extra work before the thread pool, rather than accumulating an
+     # unbounded queue. This is bounded fixture admission, not production capacity.
+@@ -354,11 +369,37 @@ def create_app(
+             scope, receipt_id, await _json_request(request, ReceiptAck, max_json_bytes)
+         )
+ 
++    if provider_stats:
++        async def provider_stats_identity(request: Request) -> ProviderStatsScope:
++            values = request.headers.getlist("authorization")
++            if len(values) != 1:
++                raise _APIError("unauthorized", 401)
++            parts = values[0].split(" ")
++            if len(parts) != 2 or parts[0].lower() != "bearer":
++                raise _APIError("unauthorized", 401)
++            token = parts[1]
++            if not _TOKEN.fullmatch(token) or len(token) > 4096:
++                raise _APIError("unauthorized", 401)
++            identity = provider_stats.get(token)
++            if identity is None:
++                raise _APIError("unauthorized", 401)
++            return identity
++
++        @app.get(f"{_API_PREFIX}/provider-stats")
++        async def provider_stats_route(request: Request):
++            identity = await provider_stats_identity(request)
++            value = await call_store(store.provider_stats, identity.source_scope,
++                                     identity.binding_id)
++            return JSONResponse(value, headers={
++                "Cache-Control": "no-store", "Vary": "Authorization",
++            })
++
+     if node_tokens is not None or dispatch_tokens is not None:
+         # Keep credentials disjoint: source callers cannot acquire node authority.
+         node_keys, dispatch_keys = set(node_tokens or {}), set(dispatch_tokens or {})
+-        if set(tokens) & (node_keys | dispatch_keys) or node_keys & dispatch_keys:
+-            raise ValueError("Source, node and dispatcher credentials must differ")
++        if (set(tokens) & (node_keys | dispatch_keys) or node_keys & dispatch_keys
++                or set(provider_stats) & (node_keys | dispatch_keys)):
++            raise ValueError("Source, provider-stats, node and dispatcher credentials must differ")
+         from .node_api import install_node_routes, install_dispatch_routes
+         if node_tokens is not None:
+             install_node_routes(app, store, node_tokens, call_store)
+diff --git a/render_bridge/availability.py b/render_bridge/availability.py
+index 293b161..8656ae0 100644
+--- a/render_bridge/availability.py
++++ b/render_bridge/availability.py
+@@ -3,6 +3,8 @@ import json
+ 
+ REASONS = frozenset({'ready', 'tool_missing', 'version_unsupported', 'auth_unavailable',
+                      'quota_exhausted', 'resource_unavailable', 'probe_failed', 'unverified', 'stale'})
++ACCOUNT_FAULTS = frozenset({'auth_unavailable', 'quota_exhausted'})
++HEALTH_TTL_SECONDS = 90
+ EVIDENCE = frozenset({'local_probe', 'provider_error', 'operator_validation', 'operator_attested_preflight', 'account_status', 'none'})
+ HEALTH_DDL = '''
+ CREATE TABLE IF NOT EXISTS health_revision (singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL);
+@@ -16,6 +18,26 @@ CREATE TABLE IF NOT EXISTS profile_health (
+ '''
+ 
+ 
++def profile_status_view(row, now):
++    from .domain import _utc
++    seen = row['seen'] if row is not None else None
++    fresh = seen is not None and 0 <= now - seen < HEALTH_TTL_SECONDS
++    evidence = row['evidence'] if row is not None else 'none'
++    health = row['health'] if fresh else 'unknown'
++    reason = row['reason'] if fresh else 'stale' if row is not None else 'unverified'
++    account = 'unknown'
++    if fresh and health == 'unavailable' and reason in ACCOUNT_FAULTS:
++        account = reason
++    elif fresh and health == 'unavailable' and reason == 'probe_failed' and evidence == 'account_status':
++        account = 'usage_unavailable'
++    elif fresh and health == 'available' and evidence == 'account_status':
++        account = 'verified'
++    return {'health': health, 'reason_code': reason, 'evidence_kind': evidence,
++            'account': account, 'last_account_fault': row['blocker'] if row is not None else None,
++            'observed_at': _utc(seen) if seen is not None else None,
++            'valid_until': _utc(seen + HEALTH_TTL_SECONDS) if seen is not None else None}
++
++
+ class AvailabilityMixin:
+     def _record_health(self, con, scope, node, executor, profiles, reports):
+         from .domain import _fail, _integer
+diff --git a/render_bridge/domain.py b/render_bridge/domain.py
+index d003bd6..ab00bc2 100644
+--- a/render_bridge/domain.py
++++ b/render_bridge/domain.py
+@@ -45,6 +45,20 @@ _MIMES = {"image/png": "PNG", "image/jpeg": "JPEG"}
+ _TERMINAL = {"canceled", "failed", "expired", "artifacts_ready"}
+ 
+ 
++def _project_task_state(state, *, cancel_requested, execution_mode, started,
++                        deadline, claim_expires, now):
++    """Project the current read state without changing the task or claim."""
++    lease_expired = (execution_mode == "automatic" and started
++                     and claim_expires is not None and claim_expires <= now)
++    if state not in _TERMINAL and not cancel_requested:
++        if (not started or execution_mode == "manual") and deadline <= now:
++            state = "expired"
++        elif lease_expired:
++            # Reading never turns expiry into a second start permit.
++            state = "execution_unknown"
++    return state, lease_expired
++
++
+ class DomainError(Exception):
+     def __init__(self, code: str, status: int = 400, message: str | None = None):
+         self.code = code
+@@ -58,6 +72,12 @@ class SourceScope:
+     workspace_id: str
+ 
+ 
++@dataclass(frozen=True)
++class ProviderStatsScope:
++    source_scope: SourceScope
++    binding_id: str
++
++
+ def _fail(code, status=400):
+     raise DomainError(code, status)
+ 
+@@ -367,7 +387,8 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
+                               (source, workspace)).fetchone()
+             registered = con.execute("SELECT active FROM node_registry WHERE source=? AND workspace=?", (source, workspace)).fetchall()
+         authorization = "unknown" if not registered else "active" if any(r["active"] for r in registered) else "revoked"
+-        return {"state": ("attention" if authorization == "revoked" else "unknown" if row is None else "offline" if self.clock() - row["seen"] >= 90 else row["state"]),
++        return {"state": ("attention" if authorization == "revoked" else "unknown" if row is None
++                          else "offline" if not 0 <= self.clock() - row["seen"] < 90 else row["state"]),
+                 "authorization": authorization,
+                 "last_seen_at": _utc(row["seen"]) if row else None,
+                 "heartbeat_timeout_seconds": 90,
+@@ -836,7 +857,7 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
+                     WHERE h.source=? AND h.workspace=? ORDER BY h.seen DESC LIMIT 1""",
+                                    (source, workspace)).fetchone()
+                 profile_id = payload["execution_profile_id"]
+-                if (node is None or self.clock() - node["seen"] >= 90
++                if (node is None or not 0 <= self.clock() - node["seen"] < 90
+                         or node["state"] not in {"available", "busy"}
+                         or profile_id not in json.loads(node["profiles"])):
+                     _fail("node_unavailable", 503)
+@@ -886,12 +907,27 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
+             self._check_node_active(con, scope, node_id, executor_instance, required=True)
+             heartbeat = con.execute("SELECT * FROM node_heartbeats WHERE source=? AND workspace=? AND node=? AND executor=?",
+                                     (source, workspace, node_id, executor_instance)).fetchone()
+-            if (heartbeat is None or self.clock() - heartbeat["seen"] >= 90
+-                    or heartbeat["state"] != "available"):
++            now = self.clock()
++            if (heartbeat is None or not 0 <= now - heartbeat["seen"] < 90
++                    or heartbeat["state"] not in {"available", "busy"}):
+                 return {"task_id": None}
+             profiles = json.loads(heartbeat["profiles"])
++            if heartbeat["state"] == "busy":
++                # A shared Codex slot can be occupied by the other Bridge. A
++                # read-only offer lets this worker enter the local FIFO; the
++                # original claim/start endpoints still control execution.
++                if self.dispatch_mode != "node_pull" or "codex-image" not in profiles:
++                    return {"task_id": None}
++                started = con.execute("""SELECT t.payload FROM tasks t JOIN attempts a ON a.task_id=t.id
++                    WHERE t.source=? AND t.workspace=? AND a.original_node=? AND a.original_executor=?
++                    AND a.start_grant_id IS NOT NULL
++                    AND t.state NOT IN ('artifacts_ready','canceled','failed','expired')""",
++                                      (source, workspace, node_id, executor_instance))
++                if any(self._profile(row).execution_mode == "automatic" for row in started):
++                    return {"task_id": None}
++                profiles = ["codex-image"]
+             rows = con.execute("SELECT * FROM tasks WHERE source=? AND workspace=? AND state='queued' AND deadline>? ORDER BY created,id",
+-                               (source, workspace, self.clock())).fetchall()
++                               (source, workspace, now)).fetchall()
+             for row in rows:
+                 if self._profile(row).id in profiles:
+                     return {"task_id": row["id"]}
+@@ -902,18 +938,15 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
+         return get_profile(json.loads(task["payload"]).get("execution_profile_id", "fake-image"))
+ 
+     def _task_view(self, con, row):
+-        state = row["state"]
+         attempt = con.execute("SELECT * FROM attempts WHERE task_id=?", (row["id"],)).fetchone()
+         claim = con.execute("SELECT * FROM claims WHERE task_id=?", (row["id"],)).fetchone()
+-        execution_lease_expired = (self._profile(row).execution_mode == "automatic"
+-                                   and attempt and attempt["start_grant_id"]
+-                                   and claim and claim["expires"] <= self.clock())
+-        if state not in _TERMINAL and not row["cancel_requested"]:
+-            if (not attempt["start_grant_id"] or self._profile(row).execution_mode == "manual") and row["deadline"] <= self.clock():
+-                state = "expired"
+-            elif execution_lease_expired:
+-                # Reading never turns expiry into a second start permit.
+-                state = "execution_unknown"
++        mode = self._profile(row).execution_mode
++        started = attempt is not None and attempt["start_grant_id"] is not None
++        state, execution_lease_expired = _project_task_state(
++            row["state"], cancel_requested=row["cancel_requested"], execution_mode=mode,
++            started=started, deadline=row["deadline"],
++            claim_expires=None if claim is None else claim["expires"], now=self.clock(),
++        )
+         receipt = con.execute("SELECT * FROM receipts WHERE task_id=?", (row["id"],)).fetchone()
+         ack = None
+         if receipt:
+@@ -929,8 +962,7 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
+                 code = "codex_turn_timed_out"
+                 detail = {"code": code, "message": ATTENTION_MESSAGES[code]}
+         cancel_pending_started = (state == "cancel_requested" and row["cancel_requested"]
+-                                  and attempt and attempt["start_grant_id"]
+-                                  and self._profile(row).execution_mode == "automatic")
++                                  and started and mode == "automatic")
+         if detail is None and (state in {"awaiting_user", "execution_unknown"} or cancel_pending_started):
+             code = ("execution_reconciliation_overdue" if execution_lease_expired else
+                     attention["code"] if attention else
+@@ -940,7 +972,7 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
+         return {
+             "remote_task_id": row["id"], "origin_key": row["origin_key"],
+             "task_digest": row["digest"], "state": state,
+-            "action_required": ("import_original" if state == "awaiting_user" and self._profile(row).execution_mode == "manual" else None),
++            "action_required": ("import_original" if state == "awaiting_user" and mode == "manual" else None),
+             "action_required_detail": detail,
+             "poll_after_ms": 1000, "attempt_id": row["attempt_id"],
+             "request": json.loads(row["payload"]),
+diff --git a/render_bridge/executors/codex.py b/render_bridge/executors/codex.py
+index a2cd475..24d301b 100644
+--- a/render_bridge/executors/codex.py
++++ b/render_bridge/executors/codex.py
+@@ -345,10 +345,12 @@ class CodexConfig:
+     service_tier: str = ''  # Omitted by default; only a trusted node opts in.
+     responses_transport: str = 'auto'  # HTTP is an explicit accepted-node opt-in.
+     include_skill_instructions: bool = True
++    prefer_long_image_tool_wait: bool = False
++    disable_apps_and_plugins: bool = False
+ 
+     def __post_init__(self):
+         for name in ('enabled', 'image_capability_verified', 'tool_policy_verified',
+-                     'include_skill_instructions'):
++                     'include_skill_instructions', 'prefer_long_image_tool_wait', 'disable_apps_and_plugins'):
+             if type(getattr(self, name)) is not bool:
+                 raise ValueError('Codex acceptance flags must be JSON booleans')
+         if not isinstance(self.executable, str) or not self.executable.strip() or '\x00' in self.executable:
+@@ -904,6 +906,12 @@ class CodexExecutor:
+             'item savedPath. Do not use shell commands to locate, copy, move, or convert the image. '
+             'Finish the turn after one completed image generation. Do not substitute text, '
+             'browsing, or unrelated tools for image generation.')
++        if config.prefer_long_image_tool_wait:
++            instructions += (' Put `// @exec: {"yield_time_ms": 120000}` on the first line of '
++                'the functions.exec code that invokes image generation. If it returns a running '
++                'cell ID, immediately call functions.wait with that same cell_id and '
++                'yield_time_ms=120000. If the cell is still running, wait on that same ID again '
++                'until it returns a result. Do not start another image generation while waiting.')
+         if native_options['transparent_background']:
+             instructions += ' Invoke the image generation tool with transparent_background=true and preserve alpha transparency.'
+         if adapted and request.references:
+@@ -960,6 +968,8 @@ class CodexExecutor:
+                 transport_args = ['-c', provider, '-c', 'model_provider="alchemy_openai_http"']
+             context_args = ([] if config.include_skill_instructions else
+                             ['-c', 'skills.include_instructions=false'])
++            if config.disable_apps_and_plugins:
++                context_args.extend(['--disable', 'apps', '--disable', 'plugins'])
+             with StdioSession([config.executable, *transport_args, *context_args,
+                                '-c', 'mcp_servers={}',
+                                '-c', 'plugins={}', '--enable', 'image_generation',
+diff --git a/render_bridge/operational_store.py b/render_bridge/operational_store.py
+index 03a161c..54114f3 100644
+--- a/render_bridge/operational_store.py
++++ b/render_bridge/operational_store.py
+@@ -1,13 +1,156 @@
+ """Single configured-node authorization and bounded metadata audit storage."""
++from datetime import datetime, timedelta, timezone
++import json
++
+ EVENTS = frozenset({
+     'node_configured', 'terminal_failure_confirmed', 'node_revoked', 'node_reactivated', 'task_created',
+     'start_granted', 'manual_ready', 'execution_unknown', 'task_attention',
+     'cancel_requested', 'cancel_completed', 'canceled', 'withdrawn_before_start', 'receipt_committed', 'delivery_accepted', 'delivery_rejected',
+ })
+ AUDIT_CAPACITY = 1000
++_SHANGHAI = timezone(timedelta(hours=8))  # Current China civil time for the rolling 30-day view.
++_PROVIDER_FAILURE_CODES = frozenset({
++    "auth_unavailable", "quota_exhausted", "codex_turn_timed_out",
++    "codex_image_generation_failed",
++})
++_PROVIDER_STATE_BUCKETS = {
++    "canceled": "canceled",
++    "artifacts_ready": "waiting_delivery",
++    "queued": "queued",
++    "running": "in_progress",
++    "uploading": "in_progress",
++    "cancel_requested": "in_progress",
++    "execution_unknown": "needs_reconciliation",
++    "awaiting_user": "needs_reconciliation",
++}
++
++
++def _provider_result(state, ack, failure_code):
++    if ack == "accepted":
++        return "returned_to_sub2api", None
++    if ack == "rejected":
++        return "failed", "delivery_rejected"
++    if state == "expired":
++        return "failed", "deadline_expired"
++    if state == "failed":
++        reason = failure_code if failure_code in _PROVIDER_FAILURE_CODES else "unrecorded"
++        return "failed", reason
++    return _PROVIDER_STATE_BUCKETS.get(state, "other"), None
+ 
+ 
+ class OperationsMixin:
++    def provider_stats(self, scope, binding_id):
++        """Return aggregate counts for one provider binding in one source scope."""
++        from .availability import profile_status_view
++        from .domain import _fail, _project_task_state, _utc
++        from .profiles import get_profile
++
++        source, workspace = self._scope(scope)
++        if not isinstance(binding_id, str) or not 1 <= len(binding_id) <= 256:
++            _fail("invalid_filter")
++        metrics = {"total_requests": 0, "returned_to_sub2api": 0, "failed": 0,
++                   "in_progress": 0, "queued": 0, "waiting_delivery": 0,
++                   "needs_reconciliation": 0, "canceled": 0, "other": 0}
++        activity = {"oldest_queued_seconds": None, "oldest_in_progress_seconds": None}
++        first_seen = None
++        with self._read_transaction() as con:
++            nodes = con.execute("""SELECT n.node,n.executor,h.seen,h.state,h.profiles
++                FROM node_registry n LEFT JOIN node_heartbeats h
++                ON n.source=h.source AND n.workspace=h.workspace AND n.node=h.node
++                AND n.executor=h.executor WHERE n.source=? AND n.workspace=? AND n.active=1""",
++                                (source, workspace)).fetchall()
++            node = nodes[0] if len(nodes) == 1 else None
++            health = None
++            if node is not None:
++                health = con.execute("""SELECT * FROM profile_health
++                    WHERE source=? AND workspace=? AND node=? AND executor=?
++                    AND profile='codex-image'""", (source, workspace, node["node"], node["executor"])).fetchone()
++            occupied = con.execute("""SELECT 1 FROM tasks t JOIN attempts a ON t.id=a.task_id
++                WHERE t.source=? AND t.workspace=? AND a.start_grant_id IS NOT NULL
++                AND t.state NOT IN ('artifacts_ready','canceled','failed','expired')
++                AND json_extract(t.payload,'$.execution_profile_id')='codex-image'
++                AND json_extract(t.payload,'$.binding_id')=? LIMIT 1""",
++                                   (source, workspace, binding_id)).fetchone() is not None
++            rows = con.execute("""
++                SELECT t.state, t.cancel_requested, t.created, t.deadline,
++                       COALESCE(json_extract(t.payload,'$.execution_profile_id'),'fake-image') AS profile,
++                       a.start_grant_id, a.started, c.expires AS claim_expires,
++                       json_extract(k.payload,'$.decision') AS delivery_ack,
++                       json_extract(f.payload,'$.evidence.reason_code') AS failure_code
++                FROM tasks t
++                LEFT JOIN attempts a ON a.task_id=t.id
++                LEFT JOIN claims c ON c.task_id=t.id
++                LEFT JOIN receipts r ON r.task_id=t.id
++                LEFT JOIN acknowledgements k ON k.receipt_id=r.id
++                LEFT JOIN terminal_failures f ON f.task_id=t.id
++                WHERE t.source=? AND t.workspace=?
++                  AND json_extract(t.payload,'$.binding_id')=?
++                """, (source, workspace, binding_id))
++            # Start the SQLite read before taking the clock used by this snapshot.
++            now = self.clock()
++            today = datetime.fromtimestamp(now, _SHANGHAI).date()
++            days = {}
++            for offset in range(29, -1, -1):
++                day = today - timedelta(days=offset)
++                days[day] = {"date": day.isoformat(), "received": 0, "returned": 0,
++                             "failed": 0, "failure_reasons": {}}
++
++            for row in rows:
++                created = row["created"]
++                first_seen = created if first_seen is None else min(first_seen, created)
++                started = row["start_grant_id"] is not None
++                state, _ = _project_task_state(
++                    row["state"], cancel_requested=row["cancel_requested"],
++                    execution_mode=get_profile(row["profile"]).execution_mode,
++                    started=started, deadline=row["deadline"],
++                    claim_expires=row["claim_expires"], now=now,
++                )
++                bucket, reason = _provider_result(state, row["delivery_ack"], row["failure_code"])
++                metrics["total_requests"] += 1
++                metrics[bucket] += 1
++                if bucket in ("queued", "in_progress"):
++                    since = created if bucket == "queued" else row["started"] if started else None
++                    if since is not None:
++                        field = f"oldest_{bucket}_seconds"
++                        activity[field] = max(activity[field] or 0, int(now - since))
++
++                day = days.get(datetime.fromtimestamp(created, _SHANGHAI).date())
++                if day is not None:
++                    day["received"] += 1
++                    if bucket == "returned_to_sub2api":
++                        day["returned"] += 1
++                    if reason is not None:
++                        day["failed"] += 1
++                        counts = day["failure_reasons"]
++                        counts[reason] = counts.get(reason, 0) + 1
++
++        first_day = datetime.fromtimestamp(first_seen, _SHANGHAI).date() if first_seen is not None else None
++        seen = node["seen"] if node is not None else None
++        heartbeat_age = int(now - seen) if seen is not None and now >= seen else None
++        worker_state = ('unknown' if heartbeat_age is None else 'offline' if heartbeat_age >= 90
++                        else node["state"])
++        advertised = json.loads(node["profiles"]) if node is not None and node["profiles"] else []
++        return {
++            "schema_version": "1",
++            "binding_id": binding_id,
++            "tracking_since": _utc(first_seen) if first_seen is not None else None,
++            "generated_at": _utc(now),
++            "metrics": metrics,
++            "activity": activity,
++            "service": {
++                "admission_enabled": self.accepting_new_tasks,
++                "worker": worker_state,
++                "heartbeat_age_seconds": heartbeat_age,
++                "codex_advertised": worker_state in {"available", "busy", "attention"} and "codex-image" in advertised,
++                "codex_configured": "codex-image" in self.enabled_profiles,
++                "codex_slot": "busy" if occupied else "idle" if worker_state == "available" else "unknown",
++                "codex_health": profile_status_view(health, now),
++            },
++            "history": {"time_zone": "Asia/Shanghai", "basis": "received_date",
++                        "days": [value for day, value in days.items()
++                                 if first_day is not None and day >= first_day]},
++        }
++
+     def _audit(self, con, scope, kind, *, task_id=None, attempt_id=None, receipt_id=None, code=None):
+         from .readiness import ATTENTION_MESSAGES
+         if kind not in EVENTS or (code is not None and code not in ATTENTION_MESSAGES):
+diff --git a/render_bridge/runtime.py b/render_bridge/runtime.py
+index 6c7e6a8..ec96620 100644
+--- a/render_bridge/runtime.py
++++ b/render_bridge/runtime.py
+@@ -13,18 +13,20 @@ import os
+ from pathlib import Path
+ 
+ from .api import create_app
+-from .domain import BridgeStore, SourceScope
++from .domain import BridgeStore, ProviderStatsScope, SourceScope
+ from .node_api import NodeScope
+ from .profiles import enabled_profile_ids
+ 
+ 
+ def create_runtime_app(*, store, source_tokens, node_tokens, dispatch_tokens,
++                       provider_stats_tokens=None,
+                        shared_pool_enabled=False, control_token=None, reward_read_token=None,
+                        account_binding_loader=None,
+                        store_concurrency=1):
+     """Explicit injected fixture/development authority; never generates credentials."""
+     return create_app(store=store, source_tokens=source_tokens,
+                       node_tokens=node_tokens, dispatch_tokens=dispatch_tokens,
++                      provider_stats_tokens=provider_stats_tokens,
+                       shared_pool_enabled=shared_pool_enabled,
+                       control_token=control_token, reward_read_token=reward_read_token,
+                       account_binding_loader=account_binding_loader,
+@@ -46,6 +48,8 @@ class RuntimeConfig:
+     source_token_env: str = 'BRIDGE_SOURCE_TOKEN'
+     node_token_env: str = 'BRIDGE_NODE_TOKEN'
+     dispatch_token_env: str = 'BRIDGE_DISPATCH_TOKEN'
++    provider_stats_token_env: str = 'BRIDGE_PROVIDER_STATS_TOKEN'
++    provider_stats_binding_id: str | None = None
+     tls_certfile: str | None = None
+     tls_keyfile: str | None = None
+     retention_enabled: bool = False
+@@ -90,6 +94,16 @@ class RuntimeConfig:
+             raise ValueError('store_concurrency must be an integer from 1 through 128')
+         if self.shared_pool_enabled and (self.dispatch_mode != 'node_pull' or self.store_concurrency < 2):
+             raise ValueError('Shared-pool mode requires node_pull and store_concurrency >= 2')
++        if self.provider_stats_binding_id is not None and self.shared_pool_enabled:
++            raise ValueError('Provider stats require a source-scoped Bridge runtime')
++        if self.provider_stats_binding_id is not None and (
++                not isinstance(self.provider_stats_binding_id, str)
++                or not 1 <= len(self.provider_stats_binding_id) <= 256
++                or not all((c.isascii() and c.isalnum()) or c in '_.:-'
++                           for c in self.provider_stats_binding_id)
++                or not self.provider_stats_binding_id[0].isascii()
++                or not self.provider_stats_binding_id[0].isalnum()):
++            raise ValueError('Invalid provider stats binding ID')
+         if type(self.max_queued_tasks) is not int or not 1 <= self.max_queued_tasks <= 10_000:
+             raise ValueError("max_queued_tasks must be an integer from 1 through 10000")
+         for value in (self.source_id, self.workspace_id, self.node_id, self.executor_instance):
+@@ -104,6 +118,7 @@ class RuntimeConfig:
+         if self.host not in ('127.0.0.1', '::1', 'localhost') and not self.tls_certfile:
+             raise ValueError('Non-loopback binding requires explicit TLS certificate and key')
+         for value in (self.source_token_env, self.node_token_env, self.dispatch_token_env,
++                      self.provider_stats_token_env,
+                       self.control_token_env, self.reward_read_token_env):
+             if not isinstance(value, str) or not value or not value.replace('_', '').isalnum():
+                 raise ValueError('Invalid credential environment variable name')
+@@ -117,6 +132,8 @@ class RuntimeConfig:
+             return [control]
+         names = ((self.source_token_env, self.node_token_env) if self.dispatch_mode == 'node_pull'
+                  else (self.source_token_env, self.node_token_env, self.dispatch_token_env))
++        if self.provider_stats_binding_id is not None:
++            names += (self.provider_stats_token_env,)
+         values = [env.get(name) for name in names]
+         if any(not isinstance(value, str) or not value for value in values) or len(set(values)) != len(names):
+             raise ValueError('Distinct explicitly supplied credentials are required')
+@@ -128,6 +145,7 @@ class RuntimeConfig:
+         credentials = self.credentials(environ)
+         source, node = (None, None) if self.shared_pool_enabled else credentials[:2]
+         dispatcher = credentials[2] if not self.shared_pool_enabled and self.dispatch_mode == 'hatchet' else None
++        stats_token = credentials[-1] if self.provider_stats_binding_id is not None else None
+         control = credentials[0] if self.shared_pool_enabled else None
+         reward_read = (env.get(self.reward_read_token_env) or None
+                        if self.shared_pool_enabled else None)
+@@ -139,6 +157,9 @@ class RuntimeConfig:
+                             dispatch_mode=self.dispatch_mode,
+                             shared_pool_enabled=self.shared_pool_enabled)
+         scope = SourceScope(self.source_id, self.workspace_id)
++        provider_stats_tokens = (
++            {stats_token: ProviderStatsScope(scope, self.provider_stats_binding_id)}
++            if stats_token else None)
+         account_binding_client = None
+         if self.shared_pool_enabled and reward_read:
+             from .account_binding import AlchemyNodeAccountStatusClient
+@@ -150,6 +171,7 @@ class RuntimeConfig:
+         if self.shared_pool_enabled:
+             app = create_runtime_app(store=store, source_tokens={}, node_tokens=None,
+                 dispatch_tokens=None, shared_pool_enabled=True, control_token=control,
++                provider_stats_tokens=provider_stats_tokens,
+                 reward_read_token=reward_read,
+                 account_binding_loader=(account_binding_client.status_for
+                                         if account_binding_client else None),
+@@ -160,6 +182,7 @@ class RuntimeConfig:
+             app = create_runtime_app(store=store, source_tokens={source: scope},
+                 node_tokens={node: NodeScope(self.source_id, self.workspace_id, self.node_id, self.executor_instance)},
+                 dispatch_tokens={dispatcher: scope} if dispatcher else None,
++                provider_stats_tokens=provider_stats_tokens,
+                 store_concurrency=self.store_concurrency)
+         if self.retention_enabled:
+             previous_lifespan = app.router.lifespan_context
+diff --git a/render_bridge/shared_pool.py b/render_bridge/shared_pool.py
+index 6db1452..bacce62 100644
+--- a/render_bridge/shared_pool.py
++++ b/render_bridge/shared_pool.py
+@@ -473,7 +473,7 @@ class SharedPoolMixin:
+     def _shared_profile_healthy(self, con, pool_id, node_id, executor, profile_id, now):
+         status = con.execute("SELECT * FROM shared_node_status WHERE pool_id=? AND node_id=? AND executor=?",
+                              (pool_id, node_id, executor)).fetchone()
+-        if (status is None or now - status["seen"] >= 90 or status["state"] not in {"available", "busy"}
++        if (status is None or not 0 <= now - status["seen"] < 90 or status["state"] not in {"available", "busy"}
+                 or profile_id not in json.loads(status["profiles"])):
+             return False
+         health = con.execute("SELECT * FROM profile_health WHERE source='_shared_pool' AND workspace=? AND node=? AND executor=? AND profile=?",
+@@ -482,7 +482,7 @@ class SharedPoolMixin:
+             # The built-in deterministic fake executor has no provider login or
+             # account state. Real profiles still require a fresh positive probe.
+             return profile_id == "fake-image"
+-        if now - health["seen"] >= 90:
++        if not 0 <= now - health["seen"] < 90:
+             return False
+         return health["health"] == "available"
+ 
+@@ -552,7 +552,7 @@ class SharedPoolMixin:
+                                     "WHERE n.pool_id=? AND n.state='active'", (membership["pool_id"],)).fetchall()
+                 registered = registered or bool(nodes)
+                 for node in nodes:
+-                    if node["seen"] is not None and now-node["seen"] < 90:
++                    if node["seen"] is not None and 0 <= now - node["seen"] < 90:
+                         live.append(node)
+                         profiles.update(json.loads(node["reported"]))
+             free = any(self._shared_free_nodes(con, source, workspace, p, now)
+@@ -585,8 +585,9 @@ class SharedPoolMixin:
+                                           (source, workspace)).fetchall()
+                 observations = []
+                 for m in memberships:
+-                    observations.extend(con.execute("SELECT seen,state,profiles FROM shared_node_status WHERE pool_id=? AND seen>?",
+-                                                    (m["pool_id"], now-90)).fetchall())
++                    observations.extend(con.execute("SELECT seen,state,profiles FROM shared_node_status "
++                                                    "WHERE pool_id=? AND seen>? AND seen<=?",
++                                                    (m["pool_id"], now - 90, now)).fetchall())
+                 items.append({"profile_id": profile.id, "profile_revision": profile.revision,
+                               "health": "available" if healthy else "unknown",
+                               "capacity": "idle" if free else "busy",
+@@ -664,7 +665,7 @@ class SharedPoolMixin:
+             nodes = con.execute("SELECT COUNT(*) FROM shared_nodes WHERE state='active'").fetchone()[0]
+             online = con.execute("SELECT COUNT(*) FROM shared_node_status s JOIN shared_nodes n "
+                                  "ON n.pool_id=s.pool_id AND n.node_id=s.node_id AND n.executor=s.executor "
+-                                 "WHERE n.state='active' AND s.seen>?", (now-90,)).fetchone()[0]
++                                 "WHERE n.state='active' AND s.seen>? AND s.seen<=?", (now-90, now)).fetchone()[0]
+             queued = con.execute("SELECT COUNT(DISTINCT t.id) FROM tasks t "
+                                  "JOIN shared_task_pools stp ON stp.task_id=t.id "
+                                  "JOIN shared_pools p ON p.pool_id=stp.pool_id "
+@@ -677,10 +678,10 @@ class SharedPoolMixin:
+             slots_used = con.execute("SELECT COUNT(*) FROM shared_assignments WHERE state IN (" + SLOT_HOLDING_SQL + ")").fetchone()[0]
+             slots_free = con.execute("""SELECT COUNT(*) FROM shared_nodes n JOIN shared_node_status s
+                 ON s.pool_id=n.pool_id AND s.node_id=n.node_id AND s.executor=n.executor
+-                WHERE n.state='active' AND s.state='available' AND s.seen>?
++                WHERE n.state='active' AND s.state='available' AND s.seen>? AND s.seen<=?
+                 AND NOT EXISTS(SELECT 1 FROM shared_assignments a WHERE a.pool_id=n.pool_id
+                   AND a.node_id=n.node_id AND a.executor=n.executor AND a.state IN (""" + SLOT_HOLDING_SQL + "))",
+-                                  (now-90,)).fetchone()[0]
++                                  (now-90, now)).fetchone()[0]
+         return {"pools_active": pools, "workspaces_joined": workspaces,
+                 "nodes_active": nodes, "nodes_online": online,
+                 "queued_tasks": queued, "active_assignments": active,
+@@ -745,8 +746,9 @@ class SharedPoolMixin:
+     def _node_current_execution(self, con, pool_id, node_id, executor):
+         from .domain import _utc
+         row = con.execute("""SELECT a.attempt_id,a.profile,a.state AS assignment_state,
+-            a.assigned,a.started,t.state AS task_state FROM shared_assignments a
+-            LEFT JOIN tasks t ON t.id=a.task_id WHERE a.pool_id=? AND a.node_id=? AND a.executor=?
++            a.assigned,a.started,t.state AS task_state,ta.code AS attention_code FROM shared_assignments a
++            LEFT JOIN tasks t ON t.id=a.task_id LEFT JOIN task_attention ta ON ta.task_id=a.task_id
++            WHERE a.pool_id=? AND a.node_id=? AND a.executor=?
+             AND a.state IN (""" + ACTIVE_ASSIGNMENT_SQL + ") ORDER BY a.assigned DESC LIMIT 1",
+                           (pool_id, node_id, executor)).fetchone()
+         if row is None:
+@@ -758,10 +760,11 @@ class SharedPoolMixin:
+         return {"state": state, "profile": row["profile"],
+                 "assigned_at": _utc(row["assigned"]),
+                 "started_at": _utc(started_at) if started_at is not None else None,
+-                "counted": ledger is not None}
++                "counted": ledger is not None, "attention_code": row["attention_code"]}
+ 
+     def shared_node_self_status(self, identity):
+         from .domain import _fail, _utc
++        from .availability import profile_status_view
+         now = self.clock()
+         with self._read_transaction() as con:
+             node = con.execute("""SELECT n.state,n.allowed_profiles,s.seen,s.state AS heartbeat_state,
+@@ -778,12 +781,16 @@ class SharedPoolMixin:
+             tracking_since = self._shared_tracking_since(con)
+             current = self._node_current_execution(con, identity.pool_id, identity.node_id,
+                                                    identity.executor_instance)
++            codex_health = con.execute("""SELECT * FROM profile_health
++                WHERE source='_shared_pool' AND workspace=? AND node=? AND executor=?
++                AND profile='codex-image'""",
++                                       (identity.pool_id, identity.node_id, identity.executor_instance)).fetchone()
+             rows = con.execute("""SELECT profile,state,started_at,updated_at,completed_at,
+                 artifact_count,failure_code,delivery_ack,delivery_ack_at
+                 FROM node_execution_ledger WHERE pool_id=? AND node_id=? AND executor=?
+                 ORDER BY started_at DESC LIMIT 10""",
+                                (identity.pool_id, identity.node_id, identity.executor_instance)).fetchall()
+-        heartbeat_age = max(0, int(now - node["seen"])) if node["seen"] is not None else None
++        heartbeat_age = int(now - node["seen"]) if node["seen"] is not None and now >= node["seen"] else None
+         heartbeat_state = ("offline" if heartbeat_age is None or heartbeat_age >= 90
+                            else node["heartbeat_state"])
+         return {"node": {"pool_id": identity.pool_id, "node_id": identity.node_id,
+@@ -794,6 +801,7 @@ class SharedPoolMixin:
+                           "last_seen_at": _utc(node["seen"]) if node["seen"] is not None else None,
+                           "profiles": json.loads(node["profiles"] or node["allowed_profiles"])},
+                 "tracking_since": tracking_since, "current_execution": current, "metrics": metrics,
++                "codex_health": profile_status_view(codex_health, now),
+                 "recent_executions": [{"profile": r["profile"], "state": r["state"],
+                     "started_at": _utc(r["started_at"]), "updated_at": _utc(r["updated_at"]),
+                     "completed_at": _utc(r["completed_at"]) if r["completed_at"] is not None else None,
+@@ -821,7 +829,7 @@ class SharedPoolMixin:
+                 counts = self._node_execution_counts(con, node["pool_id"], node["node_id"], node["executor"])
+                 current = self._node_current_execution(con, node["pool_id"], node["node_id"], node["executor"])
+                 seen = node["seen"]
+-                age = max(0, int(now - seen)) if seen is not None else None
++                age = int(now - seen) if seen is not None and now >= seen else None
+                 liveness = ("offline" if age is None or age >= 90 else
+                             "needs_attention" if node["heartbeat_state"] == "attention" else
+                             "busy" if node["heartbeat_state"] == "busy" else "online")
+@@ -1143,7 +1151,8 @@ class SharedPoolMixin:
+                 "expires_at": _utc(row["lease_expires"]),
+                 "policy_version": row["policy_version"]}}
+ 
+-    def _assigned_task(self, con, identity, assignment_id, *, task_id=None, allow_finished=True):
++    def _assigned_task(self, con, identity, assignment_id, *, task_id=None, allow_finished=True,
++                       allow_draining_release_metadata=False):
+         from .domain import SourceScope, _fail
+         row = con.execute("SELECT * FROM shared_assignments WHERE assignment_id=?",
+                           (assignment_id,)).fetchone()
+@@ -1178,7 +1187,10 @@ class SharedPoolMixin:
+                 (row["pool_id"], task["source"], task["workspace"])).fetchone()
+             if membership is None or membership["state"] != "active" or not membership["active"]:
+                 _fail("pool_membership_required", 403)
+-        if node["state"] != "active" and not (
++        draining_release = (allow_draining_release_metadata and task_id is not None
++                            and node["state"] == "draining" and row["started"] is None
++                            and row["state"] in {"released", "expired"})
++        if node["state"] != "active" and not draining_release and not (
+                 attempt and attempt["start_grant_id"]
+                 and attempt["original_node"] == identity.node_id
+                 and attempt["original_executor"] == identity.executor_instance
+@@ -1203,9 +1215,10 @@ class SharedPoolMixin:
+         # minimal reconciliation receipt. Never re-serve prompt/reference data.
+         if row["state"] == "released" or task["state"] in {
+                 "artifacts_ready", "failed", "canceled", "expired"}:
++            unstarted_release = row["state"] in {"released", "expired"} and row["started"] is None
+             return {"remote_task_id": task["id"], "attempt_id": task["attempt_id"],
+-                    "state": task_view["state"], "receipt_id": task_view["receipt_id"],
+-                    "delivery_ack": task_view["delivery_ack"],
++                    "state": task_view["state"], "receipt_id": None if unstarted_release else task_view["receipt_id"],
++                    "delivery_ack": "pending" if unstarted_release else task_view["delivery_ack"],
+                     "assignment_id": row["assignment_id"],
+                     "assignment_state": row["state"],
+                     "release_reason": row["release_reason"]}
+@@ -1215,7 +1228,8 @@ class SharedPoolMixin:
+ 
+     def get_assigned_task(self, identity, assignment_id, task_id=None):
+         with self._read_transaction() as con:
+-            row, task, _scope = self._assigned_task(con, identity, assignment_id, task_id=task_id)
++            row, task, _scope = self._assigned_task(con, identity, assignment_id, task_id=task_id,
++                                                    allow_draining_release_metadata=True)
+             return self._node_task_view(con, row, task, self._task_view(con, task))
+ 
+     def get_assigned_task_for_task(self, identity, task_id):
