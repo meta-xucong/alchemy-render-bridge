@@ -55,7 +55,7 @@ def _recovery_key(root):
 
 
 class DesktopProviderBinding:
-    def __init__(self, endpoint, alchemy_state, state_dir, *, simulation=False):
+    def __init__(self, endpoint, alchemy_state, state_dir, *, simulation=False, transport=None):
         self.endpoint = validated_url(endpoint)
         address = urlsplit(self.endpoint)
         if simulation:
@@ -64,11 +64,13 @@ class DesktopProviderBinding:
         elif address.scheme != "https":
             raise ValueError("A dedicated HTTPS pool is required")
         self.alchemy_state, self.state_dir = Path(alchemy_state), Path(state_dir)
+        self.transport = transport
         self.csrf = token_urlsafe(28)
         self.lock = Lock()
 
     def _client(self):
-        return httpx.Client(base_url=self.endpoint, timeout=6, trust_env=False, follow_redirects=False)
+        return httpx.Client(base_url=self.endpoint, timeout=6, trust_env=False, follow_redirects=False,
+                            transport=self.transport)
 
     @staticmethod
     def _headers(session):

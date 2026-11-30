@@ -32,6 +32,8 @@
 
 导入时通过 `-ProviderPoolBindingUrl` 指定可信、独立的 HTTPS 节点池。节点池需要启用 `link_alchemy_account`，使用官方 Alchemy Bridge 节点状态核验凭据，以及 Alchemy 签名状态 API 核验归属。设置地址后，专用池将收到当前设备的 Alchemy 节点凭据用于核验。它应与既有 404token Worker 的拉取地址独立配置。绑定记录归专用池所有，接入线上 Alchemy 的积分结算另行配置。
 
+本机绑定可用 `-LocalProviderBindingPool`。专用池跟随管理器的本机状态进程启停，绑定数据存入安装目录的 `provider-binding`。绑定权限由官方 Alchemy Bridge 核验。本机池仅处理绑定，不接收生图请求。
+
 ## 模拟验收
 
 在仓库根目录用可运行 WinForms 和 WebView2 的 Windows 桌面会话执行。提供装好 `requirements-runtime.txt` 的 Python 3.12 环境。

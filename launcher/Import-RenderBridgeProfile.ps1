@@ -2,10 +2,12 @@
 param(
     [Parameter(Mandatory)][string]$ExistingProfile,
     [string]$Python,
-    [string]$ProviderPoolBindingUrl
+    [string]$ProviderPoolBindingUrl,
+    [switch]$LocalProviderBindingPool
 )
 
 $ErrorActionPreference = 'Stop'
+if ($LocalProviderBindingPool -and $ProviderPoolBindingUrl) { throw 'Choose one provider binding pool.' }
 if ($ProviderPoolBindingUrl) {
     $binding = $null
     if (-not [Uri]::TryCreate($ProviderPoolBindingUrl, [UriKind]::Absolute, [ref]$binding) -or
@@ -65,6 +67,7 @@ foreach ($route in $data.Routes) {
         $entry.FastUploadRetry = [bool]$route.FastUploadRetry
         $statsData = [ordered]@{base_url=$entry.BridgeUrl; binding_id=$entry.BindingId; token_file=$entry.StatsTokenFile}
         if ($ProviderPoolBindingUrl) { $statsData.provider_binding_pool = $binding.GetLeftPart([UriPartial]::Authority) }
+        if ($LocalProviderBindingPool) { $statsData.local_provider_binding_pool = $true }
     }
     $profile.Routes += $entry
 }

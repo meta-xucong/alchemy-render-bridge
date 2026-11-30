@@ -58,12 +58,14 @@ class ProviderStatsClient:
             return None
         return _binding_page(address)
 
-    def binding_endpoint(self):
+    def binding_settings(self):
         try:
-            value = json.loads(self.config_path.read_text(encoding="utf-8")).get("provider_binding_pool")
+            config = json.loads(self.config_path.read_text(encoding="utf-8"))
+            value = config.get("provider_binding_pool")
+            local = config.get("local_provider_binding_pool") is True
         except (OSError, ValueError, AttributeError):
-            return None
-        return value if isinstance(value, str) and value else None
+            return None, False
+        return (value if isinstance(value, str) and value else None), local
 
     def fetch(self):
         try:
@@ -267,12 +269,22 @@ def start_provider_stats_server(client, port=8767, *, alchemy_state=None, bindin
     script = Path(__file__).with_name("provider_stats.js").read_bytes()
     binding_page = client.binding_page() if isinstance(client, ProviderStatsClient) else None
     binding = None
+    local_pool = None
     binding_error = "专用节点池尚未配置。"
     if alchemy_state is not None and binding_state is not None:
         from render_bridge.provider_binding_desktop import BindingUnavailable, DesktopProviderBinding
 
-        endpoint = client.binding_endpoint()
-        if endpoint:
+        endpoint, local = client.binding_settings()
+        if local and not endpoint and not binding_simulation:
+            from render_bridge.provider_binding_local import LOCAL_ORIGIN, LocalProviderBindingPool
+
+            local_state = client.config_path.parent / "provider-binding"
+            try:
+                local_pool = LocalProviderBindingPool(local_state / "pool", alchemy_state)
+                binding = DesktopProviderBinding(LOCAL_ORIGIN, alchemy_state, local_state / "node", transport=local_pool)
+            except (OSError, ValueError):
+                binding_error = "本机专用节点池暂不可用。"
+        elif endpoint and not local:
             try:
                 binding = DesktopProviderBinding(endpoint, alchemy_state, binding_state, simulation=binding_simulation)
             except (TypeError, ValueError):
@@ -386,7 +398,13 @@ def start_provider_stats_server(client, port=8767, *, alchemy_state=None, bindin
                 notice = "unavailable"
             self._redirect_binding(notice)
 
-    server = _ProviderStatsServer(("127.0.0.1", port), Handler)
+    try:
+        server = _ProviderStatsServer(("127.0.0.1", port), Handler)
+    except BaseException:
+        if local_pool is not None:
+            local_pool.shutdown()
+        raise
+    server.local_pool = local_pool
     thread = threading.Thread(target=server.serve_forever, name="provider-stats-viewer", daemon=True)
     thread.start()
     return server, thread, f"http://127.0.0.1:{server.server_port}/"
@@ -398,6 +416,8 @@ def stop_provider_stats_server(server, thread):
         server.server_close()
     if thread is not None:
         thread.join(timeout=2)
+    if server is not None and server.local_pool is not None:
+        server.local_pool.shutdown()
 
 
 @contextmanager
