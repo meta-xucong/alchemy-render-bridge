@@ -50,6 +50,13 @@ class ProviderStatsClient:
     def __init__(self, config_path):
         self.config_path = Path(config_path)
 
+    def binding_page(self):
+        try:
+            address = json.loads(self.config_path.read_text(encoding="utf-8")).get("binding_page")
+        except (OSError, ValueError, AttributeError):
+            return None
+        return _local_binding_page(address)
+
     def fetch(self):
         try:
             config = json.loads(self.config_path.read_text(encoding="utf-8"))
@@ -126,8 +133,23 @@ class _ProviderStatsSnapshot:
                 self.pending = None
 
 
-def render_page():
-    return """<!doctype html>
+def _local_binding_page(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        parts = urlsplit(value)
+        if (parts.scheme == "http" and parts.hostname == "127.0.0.1" and parts.port
+                and not parts.username and not parts.password and parts.path == "/binding/"
+                and not parts.query and not parts.fragment
+                and value == f"http://127.0.0.1:{parts.port}/binding/"):
+            return value
+    except ValueError:
+        pass
+    return None
+
+
+def render_page(binding_url=None):
+    page = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Sub2API Provider 生图统计</title>
@@ -178,6 +200,7 @@ meter::-webkit-meter-optimum-value{background:var(--blue)}
     <span id="binding" class="muted"></span></div>
 </header>
 <main>
+  <!-- binding-entry -->
   <section class="card" aria-labelledby="current-title">
     <div class="top"><h2 id="current-title">当前任务</h2><span id="current-summary" class="muted">待完成 —</span></div>
     <div class="metrics">
@@ -216,6 +239,10 @@ meter::-webkit-meter-optimum-value{background:var(--blue)}
 </main>
 <script src="/provider-stats.js" defer></script>
 </body></html>"""
+    address = _local_binding_page(binding_url)
+    entry = (f'<section class="card"><a class="refresh" href="{address}">绑定节点</a></section>'
+             if address else "")
+    return page.replace("<!-- binding-entry -->", entry)
 
 
 class _ProviderStatsServer(ThreadingHTTPServer):
@@ -227,7 +254,8 @@ def start_provider_stats_server(client, port=8767):
     if type(port) is not int or not 0 <= port <= 65535:
         raise ValueError("Provider statistics port must be between 0 and 65535")
     script = Path(__file__).with_name("provider_stats.js").read_bytes()
-    page = render_page().encode("utf-8")
+    binding_page = client.binding_page() if isinstance(client, ProviderStatsClient) else None
+    page = render_page(binding_page).encode("utf-8")
     snapshots = _ProviderStatsSnapshot(client)
 
     class Handler(BaseHTTPRequestHandler):
