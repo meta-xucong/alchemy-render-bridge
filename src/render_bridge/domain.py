@@ -794,10 +794,16 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
             _fail("invalid_deadline")
         return deadline
 
+    def _task_digest(self, payload):
+        return _digest(payload)
+
+    def _record_task_admission(self, con, scope, task_id):
+        pass
+
     def create_task(self, scope, payload):
         source, workspace = self._scope(scope)
         deadline = self._validate_task(payload)
-        digest = _digest(payload)
+        digest = self._task_digest(payload)
         with self._transaction() as con:
             old = con.execute("SELECT * FROM tasks WHERE source=? AND workspace=? AND origin_key=?",
                               (source, workspace, payload["origin_key"])).fetchone()
@@ -872,6 +878,7 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
                             (_id("dispatch"), task_id))
             for ref in payload["references"]:
                 con.execute("INSERT OR IGNORE INTO input_pins VALUES(?,?)", (task_id, ref["input_ref"]))
+            self._record_task_admission(con, scope, task_id)
             self._audit(con, scope, "task_created", task_id=task_id, attempt_id=attempt_id)
             return self._task_view(con, self._scoped(con, "tasks", task_id, scope))
 

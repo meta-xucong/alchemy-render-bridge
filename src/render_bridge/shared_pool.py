@@ -202,16 +202,21 @@ class SharedPoolMixin:
                     (POOL_AUDIT_CAPACITY,))
 
     def create_shared_pool(self, name):
-        from .domain import _fail, _id, _text
+        from .domain import _fail, _text
         _text(name, 80)
         if not name.strip():
             _fail("invalid_string")
-        pool_id = _id("pool")
         with self._transaction() as con:
-            con.execute("INSERT INTO shared_pools VALUES(?,?,?,?,?)",
-                        (pool_id, name.strip(), 1, "uniform-slot-v1", self.clock()))
-            self._pool_event(con, pool_id, "pool_created")
+            pool_id = self._insert_shared_pool(con, name.strip())
         return {"pool_id": pool_id, "name": name.strip(), "state": "active"}
+
+    def _insert_shared_pool(self, con, name):
+        from .domain import _id
+        pool_id = _id("pool")
+        con.execute("INSERT INTO shared_pools VALUES(?,?,?,?,?)",
+                    (pool_id, name, 1, "uniform-slot-v1", self.clock()))
+        self._pool_event(con, pool_id, "pool_created")
+        return pool_id
 
     def list_shared_pools(self):
         with self._read_transaction() as con:
@@ -1316,6 +1321,9 @@ class SharedPoolMixin:
             return self._claim_view(con.execute("SELECT * FROM claims WHERE task_id=?", (task["id"],)).fetchone(),
                                     task["attempt_id"])
 
+    def _before_shared_start(self, con, scope, task_id):
+        pass
+
     def start_shared_execution(self, identity, assignment_id, claim_id):
         from .domain import _fail, _id
         with self._transaction() as con:
@@ -1336,6 +1344,7 @@ class SharedPoolMixin:
                 _fail("upload_only_claim", 409)
             if task["deadline"] <= self.clock():
                 _fail("task_expired", 409)
+            self._before_shared_start(con, scope, task["id"])
             occupied = con.execute("""SELECT t.* FROM attempts a JOIN tasks t ON t.id=a.task_id
                 WHERE a.start_grant_id IS NOT NULL AND t.id!=?
                 AND NOT EXISTS (SELECT 1 FROM shared_assignments sa WHERE sa.task_id=t.id)
