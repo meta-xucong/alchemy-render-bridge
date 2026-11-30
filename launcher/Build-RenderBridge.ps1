@@ -68,7 +68,8 @@ try {
     Copy-Item -LiteralPath @($core, $forms, $loader, $icon) -Destination $payload
     Copy-Item -LiteralPath (Join-Path $sdk 'LICENSE.txt') -Destination (Join-Path $payload 'WebView2-SDK-LICENSE.txt')
     $files = @('RenderBridge.exe.config', 'dashboard.css', 'dashboard.js', 'provider_stats.py', 'provider_stats.js',
-        'takeover/managed_worker.py', 'Import-RenderBridgeProfile.ps1', 'README.md', 'theme/RenderBridge-logo.png')
+        'takeover/managed_worker.py', 'takeover/managed_account.py', 'Import-RenderBridgeProfile.ps1',
+        'README.md', 'theme/RenderBridge-logo.png')
     $files | ForEach-Object { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $_) -Destination $payload }
     New-Item -ItemType Directory -Path (Join-Path $payload 'theme') | Out-Null
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'theme/dashboard-lines.webp') -Destination (Join-Path $payload 'theme')
