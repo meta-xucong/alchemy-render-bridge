@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS provider_pool_sponsors (
 CREATE TABLE IF NOT EXISTS provider_pool_bindings (
     node TEXT NOT NULL, executor TEXT NOT NULL, owner INTEGER NOT NULL,
     PRIMARY KEY(node, executor));
+CREATE TABLE IF NOT EXISTS provider_pool_linked_accounts (
+    node TEXT NOT NULL, executor TEXT NOT NULL, PRIMARY KEY(node,executor));
 CREATE TABLE IF NOT EXISTS provider_pool_polls (
     node TEXT NOT NULL, executor TEXT NOT NULL, seen REAL NOT NULL,
     PRIMARY KEY(node, executor));
@@ -90,7 +92,7 @@ class ProviderPoolStore(BridgeStore):
     def enroll_shared_node(self, *args, **kwargs):
         _fail("provider_pairing_required", 403)
 
-    def pair(self, code, node_id, executor, sponsor):
+    def pair(self, code, node_id, executor, sponsor, *, node_token=None):
         if not isinstance(sponsor, SponsoredNode):
             _fail("alchemy_binding_required", 403)
         supplied = (sponsor.owner, sponsor.identity.pool_id, sponsor.identity.node_id,
@@ -110,7 +112,29 @@ class ProviderPoolStore(BridgeStore):
                 _fail("invite_expired", 410)
             if tuple(invite[key] for key in ("owner", "pool", "node", "executor")) != supplied:
                 _fail("alchemy_binding_mismatch", 403)
-        return super().enroll_shared_node(code, node_id, executor, [PROFILE], accept_shared_data=True)
+        return super().enroll_shared_node(code, node_id, executor, [PROFILE],
+                                           accept_shared_data=True, node_token=node_token)
+
+    def binding_enrollment(self, identity, sponsor):
+        with self._read_transaction() as con:
+            self._require_sponsor(con, identity, sponsor)
+            enabled = con.execute("SELECT 1 FROM provider_pool_bindings WHERE node=? AND executor=? AND owner=?",
+                                  (identity.node_id, identity.executor_instance, sponsor.owner)).fetchone()
+            return {"pool_id": identity.pool_id, "node_id": identity.node_id,
+                    "executor_instance": identity.executor_instance, "enabled": enabled is not None}
+
+    def linked_account(self, identity):
+        if identity.pool_id != self.provider_pool_id:
+            return None
+        with self._read_transaction() as con:
+            row = con.execute("""SELECT s.owner,s.pool,s.node,s.executor
+                FROM provider_pool_linked_accounts l JOIN provider_pool_bindings b USING(node,executor)
+                JOIN shared_node_metadata m ON m.pool_id=? AND m.node_id=l.node AND m.executor=l.executor
+                JOIN provider_pool_sponsors s ON s.reference=m.provider_ref AND s.owner=b.owner
+                JOIN shared_nodes n ON (n.pool_id,n.node_id,n.executor)=(m.pool_id,m.node_id,m.executor)
+                WHERE l.node=? AND l.executor=? AND n.state='active'""",
+                              (identity.pool_id, identity.node_id, identity.executor_instance)).fetchone()
+        return SponsoredNode(SharedNodeIdentity(row["pool"], row["node"], row["executor"]), row["owner"]) if row else None
 
     def _require_sponsor(self, con, identity, sponsor):
         if identity.pool_id != self.provider_pool_id or not isinstance(sponsor, SponsoredNode):
@@ -140,13 +164,16 @@ class ProviderPoolStore(BridgeStore):
                     con, approved["pool_id"], approved["node_id"], approved["executor_instance"])["rewardable_images"]
         return approved
 
-    def enable_bound_node(self, identity, sponsor, confirmed_owner):
+    def enable_bound_node(self, identity, sponsor, confirmed_owner, *, linked_account=False):
         with self._transaction() as con:
             self._require_sponsor(con, identity, sponsor)
             if type(confirmed_owner) is not int or confirmed_owner != sponsor.owner:
                 _fail("alchemy_binding_mismatch", 403)
             con.execute("INSERT OR IGNORE INTO provider_pool_bindings VALUES(?,?,?)",
                         (identity.node_id, identity.executor_instance, sponsor.owner))
+            if linked_account:
+                con.execute("INSERT OR IGNORE INTO provider_pool_linked_accounts VALUES(?,?)",
+                            (identity.node_id, identity.executor_instance))
 
     def next_shared_assignment(self, identity):
         if identity.pool_id != self.provider_pool_id:

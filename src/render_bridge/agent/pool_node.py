@@ -10,6 +10,7 @@ import re
 import secrets
 import sys
 import threading
+from tempfile import NamedTemporaryFile
 import time
 import uuid
 
@@ -65,6 +66,37 @@ def _load_enrollment(state_dir: Path):
             or len(set(profiles)) != len(profiles)):
         raise ValueError("Shared node enrollment is invalid")
     return value
+
+
+def ensure_provider_enrollment(state_dir: Path, value: dict):
+    """Publish a complete worker state once, also accepting an exact repeat."""
+    root = state_dir.expanduser().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        os.chmod(root, 0o700)
+    path = root / _STATE_FILE
+    if path.exists() or path.is_symlink():
+        if _load_enrollment(root) != value:
+            raise ValueError("Existing worker enrollment does not match this binding")
+        return
+    with NamedTemporaryFile(dir=root, prefix=".enrollment-", delete=False, mode="w", encoding="utf-8") as stream:
+        staged = Path(stream.name)
+        try:
+            json.dump(value, stream, ensure_ascii=False, separators=(",", ":"))
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.close()
+            try:
+                if os.name == "nt":
+                    os.rename(staged, path)
+                else:
+                    os.link(staged, path)
+            except FileExistsError:
+                if _load_enrollment(root) != value:
+                    raise ValueError("Existing worker enrollment does not match this binding")
+        finally:
+            stream.close()
+            staged.unlink(missing_ok=True)
 
 
 def _registry_for_profiles(state_dir, config_path, profiles):

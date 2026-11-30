@@ -521,6 +521,11 @@ internal sealed class RenderBridgeLauncher : Form
         if (exiting || showingStatusUnavailable || e.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled ||
             (e.IsSuccess && webView.CoreWebView2.Source == "about:blank")) return;
 #endif
+        if (showingProviderStatsPage && ViewingProviderBinding())
+        {
+            pageStatus.Text = "404token 节点绑定";
+            return;
+        }
         if (!e.IsSuccess)
         {
             pageStatus.Text = showingProviderStatsPage
@@ -538,6 +543,12 @@ internal sealed class RenderBridgeLauncher : Form
         pageStatus.Text = showingProviderStatsPage
             ? "404token Provider 聚合统计页已加载；成功数按图片响应回执统计。"
             : "Alchemy 状态页已加载；统计来自本机 SharedPool Node Agent。";
+    }
+
+    private bool ViewingProviderBinding()
+    {
+        return webView.Source != null &&
+            webView.Source.GetLeftPart(UriPartial.Path) == ProviderStatsPageUrl + "binding/";
     }
 
     private async void ShowAlchemyPage()
@@ -630,6 +641,11 @@ internal sealed class RenderBridgeLauncher : Form
 #if TAKEOVER_V11
             ShowStatusUnavailable();
 #endif
+            return;
+        }
+        if (ViewingProviderBinding())
+        {
+            webView.CoreWebView2.Reload();
             return;
         }
         if (webView.Source != null && webView.Source.AbsoluteUri == ProviderStatsPageUrl)

@@ -320,9 +320,15 @@ internal sealed class TakeoverRuntime : IDisposable
         {
             var folder = AppDomain.CurrentDomain.BaseDirectory;
             var route = profile.Routes.Single(r => r.Kind == "pull");
-            return BuildManagedStartInfo(route.Python, folder, name, "--viewer " +
+            var alchemy = profile.Routes.Single(r => r.Kind == "pool");
+            var start = BuildManagedStartInfo(route.Python, folder, name, "--viewer " +
                 Quote(Path.Combine(folder, "provider_stats.py")) + " --config " +
-                Quote(Path.Combine(folder, "provider-stats.json")) + " --port " + ProviderViewerPort);
+                Quote(Path.Combine(folder, "provider-stats.json")) + " --port " + ProviderViewerPort +
+                " --alchemy-state " + Quote(alchemy.StateDir) + " --binding-state " +
+                Quote(Path.Combine(route.StateDir, "provider-pool-binding")) +
+                (Simulation ? " --binding-simulation" : ""));
+            start.EnvironmentVariables["PYTHONPATH"] = route.SourceDir;
+            return start;
         });
     }
 

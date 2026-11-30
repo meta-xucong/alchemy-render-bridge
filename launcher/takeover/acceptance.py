@@ -13,8 +13,11 @@ import time
 import httpx
 import uvicorn
 from starlette.responses import JSONResponse
+from render_bridge.account_binding import AlchemyBridgeSponsorClient
 from render_bridge.domain import BridgeStore, ProviderStatsScope, SourceScope
 from render_bridge.node_api import NodeScope
+from render_bridge.provider_pool import ProviderPoolStore
+from render_bridge.provider_pool_api import create_provider_pool_app
 from render_bridge.runtime import create_runtime_app
 
 
@@ -129,9 +132,17 @@ FakeExecutor.execute = timed
     pool_store.accept_shared_invite(POOL_SCOPE, pool_store.create_shared_invite(pool, 'workspace')['invite_code'])
     invite = pool_store.create_shared_invite(pool, 'node', profiles=['fake-image'])
     enrolled = pool_store.enroll_shared_node(invite['invite_code'], 'fixture-node', 'fixture-executor', ['fake-image'], accept_shared_data=True)
+    parent_identity = pool_store.shared_node_from_token(enrolled['node_token'])
+    bound_owner = 2101
+
+    async def account_status(identity):
+        owner = bound_owner if identity == parent_identity else None
+        return {'available': True, 'bound': owner is not None, 'account_user_id': owner}
+
     pull_store.provision_node(PULL_SCOPE, 'fixture-node', 'fixture-executor')
     pool_app = create_runtime_app(store=pool_store, source_tokens={}, node_tokens=None, dispatch_tokens=None,
-                                  shared_pool_enabled=True, control_token='control-fixture', store_concurrency=4)
+                                  shared_pool_enabled=True, control_token='control-fixture', store_concurrency=4,
+                                  account_binding_loader=account_status)
     pull_app = create_runtime_app(store=pull_store, source_tokens={'source-fixture': PULL_SCOPE}, dispatch_tokens=None,
         node_tokens={'node-fixture': NodeScope('fixture', 'pull', 'fixture-node', 'fixture-executor')},
         provider_stats_tokens={'stats-fixture': ProviderStatsScope(PULL_SCOPE, BINDING)}, store_concurrency=4)
@@ -154,6 +165,23 @@ FakeExecutor.execute = timed
 
     pool_host, pool_server, pool_thread = serve(pool_app)
     pull_host, pull_server, pull_thread = serve(pull_app)
+    binding_store = ProviderPoolStore(root / 'binding-bridge' / 'bridge.sqlite',
+                                       root / 'binding-bridge' / 'objects')
+    sponsor = AlchemyBridgeSponsorClient(transport=httpx.ASGITransport(app=pool_app))
+    binding_app = create_provider_pool_app(binding_store, provider_token='acceptance-provider-fixture',
+        reward_read_token='acceptance-rewards-fixture', control_token='acceptance-operator-fixture',
+        resolve_sponsor=sponsor.resolve, resolve_claim_owner=None, account_binding_loader=account_status,
+        link_alchemy_account=True)
+    pause_binding = threading.Event()
+    pause_binding.set()
+
+    @binding_app.middleware('http')
+    async def interrupt_binding(request, call_next):
+        if request.url.path == '/bridge/provider-pool/v1/binding/enable-linked' and pause_binding.is_set():
+            return JSONResponse({'error': {'code': 'simulated_interruption'}}, status_code=503)
+        return await call_next(request)
+
+    binding_host, binding_server, binding_thread = serve(binding_app)
     with local_socket() as status_socket:
         port = status_socket.getsockname()[1]
     write(states[0] / 'shared-node.json', {'url': pool_host, 'pool_id': pool, 'node_id': 'fixture-node',
@@ -175,7 +203,13 @@ FakeExecutor.execute = timed
     write(package / 'takeover.json', {'Version': 1, 'Mode': 'simulation', 'Routes': routes,
                                      'ProviderViewerPort': viewer_port})
     write(package / 'provider-stats.json', {'base_url': pull_host, 'binding_id': BINDING,
-                                          'token_file': str(root / 'stats.txt')})
+                                          'token_file': str(root / 'stats.txt'), 'provider_binding_pool': binding_host})
+    with httpx.Client(base_url=binding_host, trust_env=False, timeout=4) as control:
+        reply = control.post('/bridge/provider-pool/v1/invites', headers={
+            'Authorization': 'Bearer acceptance-operator-fixture', 'X-Alchemy-Node-Token': enrolled['node_token']})
+        reply.raise_for_status()
+        code_path = root / 'binding-code.txt'
+        code_path.write_text(reply.json()['invite_code'], encoding='ascii')
     cleanup = ['powershell.exe', '-NoProfile', '-File',
                str(Path(__file__).with_name('Stop-TakeoverFixture.ps1')), str(root)]
     log_path = root / 'manager.log'
@@ -202,13 +236,20 @@ FakeExecutor.execute = timed
                 service = pull_store.provider_stats(PULL_SCOPE, BINDING)['service']
                 return service['worker'] == 'available' and service['pull_fresh']
 
-            def launch(marker):
-                return subprocess.Popen([str(package / harness.name), str(marker)],
+            def launch(marker, phase):
+                return subprocess.Popen([str(package / harness.name), str(marker), phase, str(code_path)],
                                         env=env, stdout=log, stderr=subprocess.STDOUT)
+
+            def binding_snapshot():
+                with binding_store._read_transaction() as con:
+                    return dict(con.execute("""SELECT 'codes',COUNT(*) FROM shared_invites WHERE consumed IS NOT NULL
+                        UNION ALL SELECT 'registered',COUNT(*) FROM shared_nodes
+                        UNION ALL SELECT 'bound',COUNT(*) FROM provider_pool_bindings WHERE owner=?
+                        UNION ALL SELECT 'image_tasks',COUNT(*) FROM tasks""", (bound_owner,)).fetchall())
 
             marker_first = root / 'first-run.txt'
             launch_first = time.monotonic()
-            manager = launch(marker_first)
+            manager = launch(marker_first, 'enroll')
             until(lambda: (online() and stats_attempted.is_set()) or manager.poll() is not None, 35)
             assert online() and stats_attempted.is_set(), 'The manager did not start Alchemy and probe 404token'
             assert not pull_online(), 'Unavailable fixture was incorrectly marked online'
@@ -219,13 +260,18 @@ FakeExecutor.execute = timed
             marker_first.with_suffix('.txt.close').touch()
             assert manager.wait(timeout=20) == 0
             assert_stopped()
+            before_binding = binding_snapshot()
+            assert before_binding == {'codes': 1, 'registered': 1, 'bound': 0, 'image_tasks': 0}
+            pause_binding.clear()
 
             marker = root / 'reopened.txt'
             reopened = time.monotonic()
-            manager = launch(marker)
+            manager = launch(marker, 'resume')
             until(lambda: (marker.exists() and online() and pull_online()) or manager.poll() is not None, 50)
             reconnect_time = round(time.monotonic() - reopened, 3)
             assert marker.exists() and online() and pull_online(), 'Close and reopen did not reconnect both routes'
+            after_binding = binding_snapshot()
+            assert after_binding == {'codes': 1, 'registered': 1, 'bound': 1, 'image_tasks': 0}
 
             def read_events(state):
                 path = state / 'fixture-events.jsonl'
@@ -260,7 +306,8 @@ FakeExecutor.execute = timed
                     'mock_outage_then_online_seconds': launch_time, 'reopen_seconds': reconnect_time,
                     'both_dashboards_loaded': True, 'window_closed_to_tray': True, 'tray_exit_stopped_workers': True,
                     'owned_workers_after_close': 0, 'owned_stats_viewer_after_close': 0,
-                    'packaged_logo_verified': True, 'real_generations': 0}
+                    'packaged_logo_verified': True, 'real_generations': 0,
+                    'binding_before_restart': before_binding, 'binding_after_restart': after_binding}
         write(root / 'acceptance.json', evidence)
         print(json.dumps(evidence), flush=True)
     finally:
@@ -268,7 +315,8 @@ FakeExecutor.execute = timed
             manager.terminate()
             manager.wait(timeout=10)
         subprocess.run(cleanup, check=True)
-        for server, thread in ((pool_server, pool_thread), (pull_server, pull_thread)):
+        for server, thread in ((pool_server, pool_thread), (pull_server, pull_thread),
+                               (binding_server, binding_thread)):
             server.should_exit = True
             thread.join(5)
 

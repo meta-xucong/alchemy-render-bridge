@@ -380,7 +380,7 @@ class SharedPoolMixin:
             self._pool_event(con, pool_id, "workspace_left", source=source, workspace=workspace)
         return {"membership": "revoked"}
 
-    def enroll_shared_node(self, code, node_id, executor_instance, profiles, *, accept_shared_data):
+    def enroll_shared_node(self, code, node_id, executor_instance, profiles, *, accept_shared_data, node_token=None):
         from .domain import _fail, _id, _text
         if type(accept_shared_data) is not bool or not accept_shared_data:
             _fail("sharing_consent_required", 403)
@@ -389,7 +389,10 @@ class SharedPoolMixin:
                 or len(set(profiles)) != len(profiles)
                 or any(p not in self.enabled_profiles for p in profiles)):
             _fail("invalid_node_profiles")
-        token = "brg_node_" + secrets.token_urlsafe(32)
+        if node_token is not None and (not isinstance(node_token, str)
+                or not re.fullmatch(r"brg_node_[A-Za-z0-9_-]{43}", node_token)):
+            _fail("invalid_node_token")
+        token = node_token or "brg_node_" + secrets.token_urlsafe(32)
         digest, code_digest = self._shared_hash(token), self._shared_hash(code)
         with self._transaction() as con:
             invite = con.execute("SELECT * FROM shared_invites WHERE code_hash=?", (code_digest,)).fetchone()
@@ -405,6 +408,9 @@ class SharedPoolMixin:
             if con.execute("SELECT 1 FROM shared_nodes WHERE pool_id=? AND node_id=? AND executor=?",
                            (invite["pool_id"], node_id, executor_instance)).fetchone():
                 _fail("node_already_registered", 409)
+            if node_token is not None and con.execute(
+                    "SELECT 1 FROM shared_node_credentials WHERE token_hash=?", (digest,)).fetchone():
+                _fail("node_credential_conflict", 409)
             now = self.clock()
             con.execute("INSERT INTO shared_nodes VALUES(?,?,?,?,?,?,?,NULL)",
                         (invite["pool_id"], node_id, executor_instance, "active", 1,

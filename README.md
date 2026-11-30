@@ -75,3 +75,9 @@ Bridge不区分Alchemy V1/V2/V3/Lab/Video OS；各版本应在Alchemy侧适配�
 ## Multi-node shared pool
 
 The audited shared-pool implementation plan, API/data contracts, scheduler/recovery rules, console/Agent flow, security/migration, tests, and release/rollback procedure are indexed in [docs/multi-node-shared-pool](docs/multi-node-shared-pool/00_INDEX_AND_SCOPE.md). These documents narrow the earlier RB35 PostgreSQL recommendation to multi-Bridge replication/high availability; the first multi-worker service remains one SQLite-authoritative Bridge instance.
+
+### 404token 专用节点池绑定
+
+绑定页由 `install_aiself_provider_binding_ui` 显式启用，使用 Alchemy 同源的 `/binding/` 和现有 aiself 登录会话。服务端向 Alchemy 的账号接口核验身份，再由可信的设备注册配置选取本机节点。设备注册、节点池地址、设备恢复密钥和 Worker 状态目录需要跨重启保持一致。账号挑战可以在一次续绑时重新取得。
+
+隔离验收见 [Chromium 重启测试](tests/test_aiself_binding_restart.py)。测试使用本机 Alchemy 登录换票和账号绑定处理器、模拟 aiself 测试账号，以及临时 SQLite 和 Worker 状态目录。

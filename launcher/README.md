@@ -26,6 +26,12 @@
 
 导入会读取现有配置，把两条线路的 Worker 源码路径指向新包，继续引用现有状态目录、绑定文件和 Codex 会话。导入生成的 `takeover.json` 和 `provider-stats.json` 只在本机使用。等原管理器处理完任务并从托盘退出后，再打开新目录里的 `RenderBridge.exe` 。
 
+## 404token 节点绑定
+
+打开「404token / Sub2API」页面，点击「绑定节点」。管理器使用原 Alchemy 节点凭据向专用 RenderBridge 节点池核验当前账号。核验成功后，首次登记需要管理员为该节点签发的一次性码。节点码已消费时，重启管理器后点击「继续绑定」即可恢复。
+
+导入时通过 `-ProviderPoolBindingUrl` 指定可信、独立的 HTTPS 节点池。节点池需要启用 `link_alchemy_account`，使用官方 Alchemy Bridge 节点状态核验凭据，以及 Alchemy 签名状态 API 核验归属。设置地址后，专用池将收到当前设备的 Alchemy 节点凭据用于核验。它应与既有 404token Worker 的拉取地址独立配置。绑定记录归专用池所有，接入线上 Alchemy 的积分结算另行配置。
+
 ## 模拟验收
 
 在仓库根目录用可运行 WinForms 和 WebView2 的 Windows 桌面会话执行。提供装好 `requirements-runtime.txt` 的 Python 3.12 环境。

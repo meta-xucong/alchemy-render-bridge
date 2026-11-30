@@ -56,10 +56,12 @@ def dashboard_module():
     return module
 
 
-def test_dashboard_only_links_to_opt_in_local_binding():
+def test_dashboard_only_links_to_opt_in_binding_origins():
     module = dashboard_module()
     assert ">绑定节点</a>" not in module.render_page()
     assert ">绑定节点</a>" not in module.render_page("https://example.invalid/binding/")
+    assert ">绑定节点</a>" not in module.render_page("https://alchemy.aiself.vip/binding/?unexpected=1")
+    assert 'href="https://alchemy.aiself.vip/binding/"' in module.render_page("https://alchemy.aiself.vip/binding/")
     assert ">绑定节点</a>" not in module.render_page("http://127.0.0.1:3001/binding/?unexpected=1")
     assert 'href="http://127.0.0.1:3001/binding/"' in module.render_page("http://127.0.0.1:3001/binding/")
 

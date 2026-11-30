@@ -28,6 +28,7 @@ class Pairing(BaseModel):
     node_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")
     executor_instance: str = Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")
     consent: bool
+    node_token: str | None = Field(default=None, pattern=r"^brg_node_[A-Za-z0-9_-]{43}$")
 
 
 class Claim(BaseModel):
@@ -62,16 +63,27 @@ class DeliveryResponse(JSONResponse):
 
 def create_provider_pool_app(store, *, provider_token, control_token, reward_read_token,
                              resolve_sponsor, resolve_claim_owner, account_binding_loader,
-                             completion_timeout=180, poll_interval=0.05):
+                             completion_timeout=180, poll_interval=0.05, link_alchemy_account=False):
     """Attach isolated provider routes; identity and claim verification are server adapters."""
     secrets = (provider_token, control_token, reward_read_token)
     if any(type(secret) is not str or not secret.isascii() or len(secret) < 16 for secret in secrets) or len(set(secrets)) != 3:
         raise ValueError("Provider, control, and reward-read credentials must be distinct")
     if not 0 < completion_timeout <= 600 or not 0 < poll_interval <= 1:
         raise ValueError("Invalid provider time budgets")
+    async def account_status(identity):
+        linked = await asyncio.to_thread(store.linked_account, identity) if link_alchemy_account else None
+        if linked is None:
+            return await account_binding_loader(identity)
+        status = await account_binding_loader(linked.identity)
+        if not isinstance(status, dict) or status.get("available") is not True:
+            return {"available": False, "bound": False, "account_user_id": None}
+        if status.get("bound") is True and status.get("account_user_id") == linked.owner:
+            return status
+        return {"available": True, "bound": False, "account_user_id": None}
+
     app = create_app(store=store, source_tokens={}, shared_pool_enabled=True,
                      control_token=control_token, reward_read_token=reward_read_token,
-                     account_binding_loader=account_binding_loader, store_concurrency=16)
+                     account_binding_loader=account_status, store_concurrency=16)
 
     def authenticated(request, secret):
         values = request.headers.getlist("authorization")
@@ -97,6 +109,31 @@ def create_provider_pool_app(store, *, provider_token, control_token, reward_rea
             return None
         return await asyncio.to_thread(store.shared_node_from_token, authorization[0][7:])
 
+    if link_alchemy_account:
+        @app.get("/bridge/provider-pool/v1/binding/sponsor")
+        async def linked_sponsor(request: Request):
+            owner = await sponsor(request)
+            if owner is None:
+                return response("alchemy_binding_required", 403)
+            parent = owner.identity
+            return JSONResponse({"account_user_id": owner.owner, "pool_id": parent.pool_id,
+                                 "node_id": parent.node_id, "executor_instance": parent.executor_instance},
+                                headers={"Cache-Control": "no-store"})
+
+        @app.post("/bridge/provider-pool/v1/binding/enable-linked")
+        async def enable_linked(request: Request):
+            identity, owner = await child(request), await sponsor(request)
+            if identity is None or owner is None:
+                return response("alchemy_binding_mismatch", 403)
+            status = await account_binding_loader(owner.identity)
+            if not isinstance(status, dict) or status.get("available") is not True:
+                return response("alchemy_binding_unavailable", 503)
+            if status.get("bound") is not True or status.get("account_user_id") != owner.owner:
+                return response("alchemy_binding_mismatch", 403)
+            await asyncio.to_thread(store.enable_bound_node, identity, owner,
+                                    status["account_user_id"], linked_account=True)
+            return JSONResponse({"bound": True}, headers={"Cache-Control": "no-store"})
+
     @app.post("/bridge/provider-pool/v1/invites")
     async def issue(request: Request):
         if not authenticated(request, control_token):
@@ -114,10 +151,32 @@ def create_provider_pool_app(store, *, provider_token, control_token, reward_rea
         data = await _json_request(request, Pairing, 4096)
         if not data["consent"]:
             return response("alchemy_binding_and_consent_required", 403)
-        return await asyncio.to_thread(store.pair, data["code"], data["node_id"], data["executor_instance"], owner)
+        enrolled = await asyncio.to_thread(
+            store.pair, data["code"], data["node_id"], data["executor_instance"], owner,
+            node_token=data.get("node_token"))
+        return JSONResponse(enrolled, headers={"Cache-Control": "no-store"})
+
+    @app.get("/bridge/provider-pool/v1/binding/enrollment")
+    async def enrollment(request: Request):
+        identity, owner = await child(request), await sponsor(request)
+        if owner is None:
+            return response("alchemy_binding_mismatch", 403)
+        if identity is None:
+            return response("node_enrollment_missing", 404)
+        result = await asyncio.to_thread(store.binding_enrollment, identity, owner)
+        if result["enabled"]:
+            bound = await account_status(identity)
+            if not isinstance(bound, dict) or bound.get("available") is not True:
+                return response("alchemy_binding_unavailable", 503)
+            if bound.get("bound") and bound.get("account_user_id") != owner.owner:
+                return response("alchemy_binding_mismatch", 403)
+            result["enabled"] = bound.get("bound") is True
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @app.post("/bridge/provider-pool/v1/binding/confirm")
     async def confirm(request: Request):
+        if resolve_claim_owner is None:
+            return response("browser_binding_unavailable", 404)
         identity, owner = await child(request), await sponsor(request)
         if identity is None or owner is None:
             return response("alchemy_binding_mismatch", 403)

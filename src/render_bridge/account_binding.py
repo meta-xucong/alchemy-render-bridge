@@ -11,6 +11,7 @@ import httpx
 
 
 ALCHEMY_ACCOUNT_API = "https://alchemy.aiself.vip"
+ALCHEMY_BRIDGE_API = "https://bridge.aiself.vip"
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _SIGNATURE_CONTEXT = "renderbridge-node-binding-v1"
 _KEY_CONTEXT = b"alchemy-node-binding-status-key-v1"
@@ -83,6 +84,39 @@ class AlchemyNodeAccountStatusClient:
             return {"available": False, "bound": False, "account_user_id": None}
         return {"available": True, "bound": value["bound"],
                 "account_user_id": account_user_id}
+
+    async def close(self):
+        await self.http.aclose()
+
+
+class AlchemyBridgeSponsorClient:
+    """Authenticate the existing Alchemy node through its official Bridge."""
+
+    def __init__(self, *, transport=None):
+        self.http = httpx.AsyncClient(base_url=ALCHEMY_BRIDGE_API, timeout=5,
+                                     follow_redirects=False, trust_env=False, transport=transport)
+
+    async def resolve(self, token):
+        from .provider_pool import SponsoredNode
+        from .shared_pool import SharedNodeIdentity
+
+        if not isinstance(token, str) or not re.fullmatch(r"brg_node_[A-Za-z0-9_-]{43}", token):
+            return None
+        try:
+            response = await self.http.get("/bridge/node/v2/status", headers={"Authorization": "Bearer " + token})
+            if response.status_code != 200:
+                return None
+            payload = response.json()
+            node, binding = payload["node"], payload["account_binding"]
+            owner = binding["account_user_id"]
+            keys = tuple(node[name] for name in ("pool_id", "node_id", "executor_instance"))
+            if (node["state"] != "active" or binding["available"] is not True or binding["bound"] is not True
+                    or type(owner) is not int or owner <= 0
+                    or any(not isinstance(key, str) or not _IDENTIFIER.fullmatch(key) for key in keys)):
+                return None
+            return SponsoredNode(SharedNodeIdentity(*keys), owner)
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            return None
 
     async def close(self):
         await self.http.aclose()
