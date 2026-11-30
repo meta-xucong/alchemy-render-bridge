@@ -4,6 +4,8 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -23,6 +25,8 @@ internal sealed class RenderBridgeLauncher : Form
     private string dashboardStyles = "";
     private bool? alchemyStatusListening;
     private bool showingStatusUnavailable;
+    private readonly Button codexAccountButton;
+    private bool codexLoginPending;
 #else
     private const string InstanceName = @"Local\AlchemyRenderBridge.Manager";
     private const string LocalStatusPageUrl = "http://127.0.0.1:8766/";
@@ -181,6 +185,14 @@ internal sealed class RenderBridgeLauncher : Form
 #endif
         toolbar.Controls.Add(startNodeAgentButton);
 
+#if TAKEOVER_V11
+        codexAccountButton = CreateToolbarButton();
+        codexAccountButton.Size = new Size(148, 36);
+        codexAccountButton.Click += async delegate { await SignInToCodexAsync(); };
+        toolbar.Controls.Add(codexAccountButton);
+        RefreshCodexAccountStatus();
+#endif
+
         pageStatus = new Label();
         pageStatus.Dock = DockStyle.Bottom;
         pageStatus.Height = 27;
@@ -244,6 +256,7 @@ internal sealed class RenderBridgeLauncher : Form
             bool listening = IsLocalStatusPageListening();
             SetNodeStartedState(listening);
 #if TAKEOVER_V11
+            RefreshCodexAccountStatus();
             if (pageInitialized && !showingProviderStatsPage && alchemyStatusListening != listening)
                 OpenAlchemyStatusPage(listening);
             if (!nodeStartPending && DateTime.UtcNow >= nextWorkerCheck)
@@ -352,7 +365,53 @@ internal sealed class RenderBridgeLauncher : Form
         refreshButton.Location = new Point(right - refreshButton.Width, top);
         right = refreshButton.Left - gap;
         startNodeAgentButton.Location = new Point(right - startNodeAgentButton.Width, top);
+#if TAKEOVER_V11
+        codexAccountButton.Location = new Point(startNodeAgentButton.Left - gap - codexAccountButton.Width, top);
+#endif
     }
+
+#if TAKEOVER_V11
+    private void RefreshCodexAccountStatus()
+    {
+        string status = takeover.ReadCodexAccountStatus();
+        bool ready = status == "ready";
+        codexAccountButton.Visible = !takeover.Simulation;
+        codexAccountButton.Text = codexLoginPending ? "Codex 登录中…" :
+            ready ? "Codex 已就绪" :
+            status == "login_required" ? "登录 Codex" :
+            status == "usage_unavailable" ? "Codex 使用受限" :
+            status == "unverified" ? "重新登录 Codex" : "检查 Codex…";
+        codexAccountButton.Enabled = !exiting && !codexLoginPending &&
+            (status == "login_required" || status == "unverified");
+        GlassTheme.ConfigureButton(codexAccountButton, ready ? GlassButtonStyle.Ready : GlassButtonStyle.Secondary);
+    }
+
+    private async Task SignInToCodexAsync()
+    {
+        if (exiting || codexLoginPending) return;
+        codexLoginPending = true;
+        RefreshCodexAccountStatus();
+        try
+        {
+            using (var process = takeover.StartCodexLogin())
+            {
+                pageStatus.Text = "请在浏览器完成 Codex 登录，检查通过后会自动恢复接单。";
+                await Task.Run(() => process.WaitForExit());
+                if (!exiting && process.ExitCode != 0)
+                    pageStatus.Text = "Codex 登录未完成，可再次尝试。";
+            }
+        }
+        catch (Exception)
+        {
+            if (!exiting) pageStatus.Text = "无法打开 Codex 登录，请检查配置的 CLI 是否可用。";
+        }
+        finally
+        {
+            codexLoginPending = false;
+            if (!exiting) RefreshCodexAccountStatus();
+        }
+    }
+#endif
 
     private void RefreshNodeButtonState()
     {
@@ -464,6 +523,11 @@ internal sealed class RenderBridgeLauncher : Form
         if (exiting || showingStatusUnavailable || e.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled ||
             (e.IsSuccess && webView.CoreWebView2.Source == "about:blank")) return;
 #endif
+        if (showingProviderStatsPage && ViewingProviderBinding())
+        {
+            pageStatus.Text = "404token 节点绑定";
+            return;
+        }
         if (!e.IsSuccess)
         {
             pageStatus.Text = showingProviderStatsPage
@@ -481,6 +545,12 @@ internal sealed class RenderBridgeLauncher : Form
         pageStatus.Text = showingProviderStatsPage
             ? "404token Provider 聚合统计页已加载；成功数按图片响应回执统计。"
             : "Alchemy 状态页已加载；统计来自本机 SharedPool Node Agent。";
+    }
+
+    private bool ViewingProviderBinding()
+    {
+        return webView.Source != null &&
+            webView.Source.GetLeftPart(UriPartial.Path) == ProviderStatsPageUrl + "binding/";
     }
 
     private async void ShowAlchemyPage()
@@ -573,6 +643,11 @@ internal sealed class RenderBridgeLauncher : Form
 #if TAKEOVER_V11
             ShowStatusUnavailable();
 #endif
+            return;
+        }
+        if (ViewingProviderBinding())
+        {
+            webView.CoreWebView2.Reload();
             return;
         }
         if (webView.Source != null && webView.Source.AbsoluteUri == ProviderStatsPageUrl)
@@ -965,9 +1040,29 @@ internal sealed class RenderBridgeLauncher : Form
         Close();
     }
 
-    [STAThread]
-    private static void Main()
+    private static string ExitEventName()
     {
+        using (var sha = SHA256.Create())
+        {
+            string path = Path.GetFullPath(AppDomain.CurrentDomain.BaseDirectory).TrimEnd('\\').ToUpperInvariant();
+            string suffix = BitConverter.ToString(sha.ComputeHash(Encoding.Unicode.GetBytes(path))).Replace("-", "");
+            return InstanceName + ".Exit." + suffix;
+        }
+    }
+
+    [STAThread]
+    private static void Main(string[] args)
+    {
+        if (args.Length == 1 && args[0] == "--exit")
+        {
+            try
+            {
+                using (var exitRequest = EventWaitHandle.OpenExisting(ExitEventName()))
+                    Environment.ExitCode = exitRequest.Set() ? 0 : 1;
+            }
+            catch (WaitHandleCannotBeOpenedException) { Environment.ExitCode = 2; }
+            return;
+        }
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         try
@@ -991,6 +1086,7 @@ internal sealed class RenderBridgeLauncher : Form
                         return;
                     }
 
+                    using (var exitRequest = new EventWaitHandle(false, EventResetMode.AutoReset, ExitEventName()))
                     using (RenderBridgeLauncher form = new RenderBridgeLauncher())
                     {
                         // Create the handle before another launch can request activation.
@@ -1004,8 +1100,14 @@ internal sealed class RenderBridgeLauncher : Form
                                 }
                                 catch (InvalidOperationException) { } // The form is closing.
                             }, null, Timeout.Infinite, false);
+                        RegisteredWaitHandle requestExit = ThreadPool.RegisterWaitForSingleObject(
+                            exitRequest, delegate
+                            {
+                                try { form.BeginInvoke((Action)form.ExitApplication); }
+                                catch (InvalidOperationException) { }
+                            }, null, Timeout.Infinite, false);
                         try { Application.Run(form); }
-                        finally { activation.Unregister(null); }
+                        finally { requestExit.Unregister(null); activation.Unregister(null); }
                     }
                 }
             }

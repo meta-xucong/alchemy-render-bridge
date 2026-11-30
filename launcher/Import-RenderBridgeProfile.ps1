@@ -1,10 +1,21 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$ExistingProfile,
-    [string]$Python
+    [string]$Python,
+    [string]$ProviderPoolBindingUrl,
+    [switch]$LocalProviderBindingPool
 )
 
 $ErrorActionPreference = 'Stop'
+if ($LocalProviderBindingPool -and $ProviderPoolBindingUrl) { throw 'Choose one provider binding pool.' }
+if ($ProviderPoolBindingUrl) {
+    $binding = $null
+    if (-not [Uri]::TryCreate($ProviderPoolBindingUrl, [UriKind]::Absolute, [ref]$binding) -or
+        $binding.Scheme -ne 'https' -or !$binding.Host -or $binding.AbsolutePath -ne '/' -or
+        $binding.UserInfo -or $binding.Query -or $binding.Fragment) {
+        throw 'The dedicated provider binding pool must be a trusted HTTPS origin.'
+    }
+}
 if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'RenderBridge.exe') -PathType Leaf)) {
     throw 'Run this script from the extracted RenderBridge package.'
 }
@@ -55,6 +66,8 @@ foreach ($route in $data.Routes) {
         if ($route.NodeAccessKeyFile) { $entry.NodeAccessKeyFile = Resolve-LocalPath $route.NodeAccessKeyFile 'Leaf' }
         $entry.FastUploadRetry = [bool]$route.FastUploadRetry
         $statsData = [ordered]@{base_url=$entry.BridgeUrl; binding_id=$entry.BindingId; token_file=$entry.StatsTokenFile}
+        if ($ProviderPoolBindingUrl) { $statsData.provider_binding_pool = $binding.GetLeftPart([UriPartial]::Authority) }
+        if ($LocalProviderBindingPool) { $statsData.local_provider_binding_pool = $true }
     }
     $profile.Routes += $entry
 }

@@ -1,0 +1,287 @@
+"""Opt-in OpenAI Images facade for the dedicated RenderBridge node pool."""
+import asyncio
+import base64
+import hmac
+import logging
+import re
+import sqlite3
+import time
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
+
+from fastapi import Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from .api import _json_request, create_app
+from .domain import DomainError
+from .provider_pool import PROFILE, PROVIDER_BINDING, PROVIDER_SCOPE, SponsoredNode
+
+
+MODEL = "gpt-image-2"
+LOG = logging.getLogger(__name__)
+
+
+class Pairing(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    code: str = Field(min_length=32, max_length=256)
+    node_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")
+    executor_instance: str = Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")
+    consent: bool
+    node_token: str | None = Field(default=None, pattern=r"^brg_node_[A-Za-z0-9_-]{43}$")
+
+
+class Claim(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    challenge: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
+
+
+class ImageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    model: str
+    prompt: str = Field(min_length=1, max_length=16000)
+    n: int = 1
+    size: str = "auto"
+    quality: str = "auto"
+    response_format: str = "b64_json"
+
+
+class DeliveryResponse(JSONResponse):
+    def __init__(self, content, acknowledge):
+        super().__init__(content, headers={"Cache-Control": "no-store"})
+        self.acknowledge = acknowledge
+
+    async def __call__(self, scope, receive, send):
+        if await Request(scope, receive).is_disconnected():
+            return
+        await super().__call__(scope, receive, send)
+        try:
+            await self.acknowledge()
+        except (DomainError, OSError, sqlite3.Error):
+            LOG.warning("A dedicated-provider image response was sent without a confirmed receipt")
+
+
+def create_provider_pool_app(store, *, provider_token, control_token, reward_read_token,
+                             resolve_sponsor, resolve_claim_owner, account_binding_loader,
+                             completion_timeout=180, poll_interval=0.05, link_alchemy_account=False):
+    """Attach isolated provider routes; identity and claim verification are server adapters."""
+    secrets = (provider_token, control_token, reward_read_token)
+    if any(type(secret) is not str or not secret.isascii() or len(secret) < 16 for secret in secrets) or len(set(secrets)) != 3:
+        raise ValueError("Provider, control, and reward-read credentials must be distinct")
+    if not 0 < completion_timeout <= 600 or not 0 < poll_interval <= 1:
+        raise ValueError("Invalid provider time budgets")
+    async def account_status(identity):
+        linked = await asyncio.to_thread(store.linked_account, identity) if link_alchemy_account else None
+        if linked is None:
+            return await account_binding_loader(identity)
+        status = await account_binding_loader(linked.identity)
+        if not isinstance(status, dict) or status.get("available") is not True:
+            return {"available": False, "bound": False, "account_user_id": None}
+        if status.get("bound") is True and status.get("account_user_id") == linked.owner:
+            return status
+        return {"available": True, "bound": False, "account_user_id": None}
+
+    app = create_app(store=store, source_tokens={}, shared_pool_enabled=True,
+                     control_token=control_token, reward_read_token=reward_read_token,
+                     account_binding_loader=account_status, store_concurrency=16)
+
+    def authenticated(request, secret):
+        values = request.headers.getlist("authorization")
+        return len(values) == 1 and values[0].isascii() and hmac.compare_digest(values[0], "Bearer " + secret)
+
+    def response(code, status, *, retryable=False):
+        return JSONResponse({"error": {"code": code, "message": code, "retryable": retryable}},
+                            status_code=status, headers={"Cache-Control": "no-store"})
+
+    def before_admission():
+        return response("bridge_busy_before_admission", 503, retryable=True)
+
+    async def sponsor(request):
+        keys = request.headers.getlist("x-alchemy-node-token")
+        if len(keys) != 1 or not keys[0] or len(keys[0]) > 4096:
+            return None
+        verified = await resolve_sponsor(keys[0])
+        return verified if isinstance(verified, SponsoredNode) else None
+
+    async def child(request):
+        authorization = request.headers.getlist("authorization")
+        if len(authorization) != 1 or not authorization[0].startswith("Bearer "):
+            return None
+        return await asyncio.to_thread(store.shared_node_from_token, authorization[0][7:])
+
+    if link_alchemy_account:
+        @app.get("/bridge/provider-pool/v1/binding/sponsor")
+        async def linked_sponsor(request: Request):
+            owner = await sponsor(request)
+            if owner is None:
+                return response("alchemy_binding_required", 403)
+            parent = owner.identity
+            return JSONResponse({"account_user_id": owner.owner, "pool_id": parent.pool_id,
+                                 "node_id": parent.node_id, "executor_instance": parent.executor_instance},
+                                headers={"Cache-Control": "no-store"})
+
+        @app.post("/bridge/provider-pool/v1/binding/enable-linked")
+        async def enable_linked(request: Request):
+            identity, owner = await child(request), await sponsor(request)
+            if identity is None or owner is None:
+                return response("alchemy_binding_mismatch", 403)
+            status = await account_binding_loader(owner.identity)
+            if not isinstance(status, dict) or status.get("available") is not True:
+                return response("alchemy_binding_unavailable", 503)
+            if status.get("bound") is not True or status.get("account_user_id") != owner.owner:
+                return response("alchemy_binding_mismatch", 403)
+            await asyncio.to_thread(store.enable_bound_node, identity, owner,
+                                    status["account_user_id"], linked_account=True)
+            return JSONResponse({"bound": True}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/bridge/provider-pool/v1/invites")
+    async def issue(request: Request):
+        if not authenticated(request, control_token):
+            return response("operator_required", 401)
+        owner = await sponsor(request)
+        if owner is None:
+            return response("alchemy_binding_required", 403)
+        return await asyncio.to_thread(store.issue_node_invite, owner)
+
+    @app.post("/bridge/provider-pool/v1/enroll")
+    async def enroll(request: Request):
+        owner = await sponsor(request)
+        if owner is None:
+            return response("alchemy_binding_and_consent_required", 403)
+        data = await _json_request(request, Pairing, 4096)
+        if not data["consent"]:
+            return response("alchemy_binding_and_consent_required", 403)
+        enrolled = await asyncio.to_thread(
+            store.pair, data["code"], data["node_id"], data["executor_instance"], owner,
+            node_token=data.get("node_token"))
+        return JSONResponse(enrolled, headers={"Cache-Control": "no-store"})
+
+    @app.get("/bridge/provider-pool/v1/binding/enrollment")
+    async def enrollment(request: Request):
+        identity, owner = await child(request), await sponsor(request)
+        if owner is None:
+            return response("alchemy_binding_mismatch", 403)
+        if identity is None:
+            return response("node_enrollment_missing", 404)
+        result = await asyncio.to_thread(store.binding_enrollment, identity, owner)
+        if result["enabled"]:
+            bound = await account_status(identity)
+            if not isinstance(bound, dict) or bound.get("available") is not True:
+                return response("alchemy_binding_unavailable", 503)
+            if bound.get("bound") and bound.get("account_user_id") != owner.owner:
+                return response("alchemy_binding_mismatch", 403)
+            result["enabled"] = bound.get("bound") is True
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @app.post("/bridge/provider-pool/v1/binding/confirm")
+    async def confirm(request: Request):
+        if resolve_claim_owner is None:
+            return response("browser_binding_unavailable", 404)
+        identity, owner = await child(request), await sponsor(request)
+        if identity is None or owner is None:
+            return response("alchemy_binding_mismatch", 403)
+        data = await _json_request(request, Claim, 4096)
+        if await resolve_claim_owner(data["challenge"]) != owner.owner:
+            return response("alchemy_binding_mismatch", 403)
+        return await asyncio.to_thread(store.confirm_sponsored_claim, identity, owner, data["challenge"])
+
+    @app.post("/bridge/provider-pool/v1/binding/enable")
+    async def enable(request: Request):
+        identity, owner = await child(request), await sponsor(request)
+        if identity is None or owner is None:
+            return response("alchemy_binding_mismatch", 403)
+        bound = await account_binding_loader(identity)
+        if not isinstance(bound, dict) or bound.get("available") is not True or bound.get("bound") is not True:
+            return response("alchemy_binding_unconfirmed", 409)
+        await asyncio.to_thread(store.enable_bound_node, identity, owner, bound.get("account_user_id"))
+        return {"bound": True}
+
+    @app.get("/v1/models")
+    async def models(request: Request):
+        if not authenticated(request, provider_token):
+            return response("provider_auth_required", 401)
+        return {"object": "list", "data": [{"id": MODEL, "object": "model", "owned_by": "renderbridge"}]}
+
+    @app.post("/v1/images/generations")
+    async def generate(request: Request):
+        if not authenticated(request, provider_token):
+            return response("provider_auth_required", 401)
+        body = await _json_request(request, ImageRequest, 65536)
+        if (body["model"] != MODEL or body.get("n", 1) != 1 or body.get("size", "auto") != "auto"
+                or body.get("quality", "auto") != "auto" or body.get("response_format", "b64_json") != "b64_json"):
+            return response("unsupported_image_request", 400)
+        keys = request.headers.getlist("idempotency-key")
+        if keys and (len(keys) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", keys[0])):
+            return response("invalid_idempotency_key", 400)
+        origin = "provider-" + (keys[0] if keys else uuid4().hex)
+        task_payload = {
+            "schema_version": "1", "origin_key": origin, "binding_id": PROVIDER_BINDING,
+            "operation": "image.generate", "execution_profile_id": PROFILE, "execution_profile_revision": "1",
+            "prompt": body["prompt"], "parameters": {"width": 32, "height": 32, "codex_adapter": "codex_cli_imagegen_v1"},
+            "references": [], "output_slot": {"slot_id": "primary", "count": 1}, "routing": "bridge_only",
+            "deadline": (datetime.fromtimestamp(store.clock(), timezone.utc) + timedelta(minutes=12)).isoformat(),
+        }
+        try:
+            task = await asyncio.to_thread(store.create_task, PROVIDER_SCOPE, task_payload)
+        except DomainError as exc:
+            if exc.code in {"node_unavailable", "queue_capacity", "bridge_draining"}:
+                return before_admission()
+            raise
+        except (OSError, sqlite3.Error):
+            return response("image_task_unknown", 409)
+
+        task_id = task["remote_task_id"]
+        accepted = False
+        deadline = asyncio.get_running_loop().time() + completion_timeout
+        try:
+            while not accepted:
+                accepted, state, expiry = await asyncio.to_thread(store.admission, task_id)
+                if accepted:
+                    break
+                if store.clock() >= expiry or asyncio.get_running_loop().time() >= deadline or state == "canceled":
+                    try:
+                        proof = await asyncio.to_thread(store.withdraw_reservation, task)
+                        if proof["status"] == "withdrawn_before_start":
+                            return before_admission()
+                    except DomainError as exc:
+                        if exc.code != "withdrawal_not_safe":
+                            raise
+                    accepted, _, _ = await asyncio.to_thread(store.admission, task_id)
+                    if not accepted:
+                        return response("image_task_unknown", 409)
+                    break
+                await asyncio.sleep(poll_interval)
+
+            while True:
+                task = await asyncio.to_thread(store.get_task, PROVIDER_SCOPE, task_id)
+                if task["state"] == "artifacts_ready":
+                    break
+                if task["state"] in {"failed", "canceled", "expired"}:
+                    return response("image_task_failed_after_admission", 409)
+                if asyncio.get_running_loop().time() >= deadline:
+                    return response("image_task_unknown", 409)
+                await asyncio.sleep(poll_interval)
+
+            receipt_id = task["receipt_id"]
+            receipt = await asyncio.to_thread(store.get_receipt, PROVIDER_SCOPE, receipt_id)
+            if (receipt["task_id"] != task_id or receipt["attempt_id"] != task["attempt_id"]
+                    or receipt["delivery_ack"] not in {"pending", "accepted"} or receipt["execution_profile_id"] != PROFILE):
+                return response("provider_receipt_mismatch", 409)
+            image, media_type = await asyncio.to_thread(store.get_artifact_content, PROVIDER_SCOPE, receipt["artifact_id"])
+            if len(image) != receipt["size"] or media_type != receipt["mime_type"] or not media_type.startswith("image/"):
+                return response("provider_artifact_mismatch", 409)
+        except (DomainError, OSError, sqlite3.Error):
+            # Preserve the existing facade's post-admission status class so
+            # an upstream 5xx policy cannot start another paid generation.
+            return response("image_task_unknown", 409)
+
+        async def ack():
+            await asyncio.to_thread(store.ack_receipt, PROVIDER_SCOPE, receipt_id, {
+                "client_receipt_id": "facade-" + task_id, "decision": "accepted",
+                "reason_code": "sub2api_image_response_sent",
+            })
+
+        return DeliveryResponse({"created": int(time.time()),
+                                 "data": [{"b64_json": base64.b64encode(image).decode("ascii")}]}, ack)
+
+    return app

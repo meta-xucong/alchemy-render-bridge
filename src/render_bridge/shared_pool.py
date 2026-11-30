@@ -202,16 +202,21 @@ class SharedPoolMixin:
                     (POOL_AUDIT_CAPACITY,))
 
     def create_shared_pool(self, name):
-        from .domain import _fail, _id, _text
+        from .domain import _fail, _text
         _text(name, 80)
         if not name.strip():
             _fail("invalid_string")
-        pool_id = _id("pool")
         with self._transaction() as con:
-            con.execute("INSERT INTO shared_pools VALUES(?,?,?,?,?)",
-                        (pool_id, name.strip(), 1, "uniform-slot-v1", self.clock()))
-            self._pool_event(con, pool_id, "pool_created")
+            pool_id = self._insert_shared_pool(con, name.strip())
         return {"pool_id": pool_id, "name": name.strip(), "state": "active"}
+
+    def _insert_shared_pool(self, con, name):
+        from .domain import _id
+        pool_id = _id("pool")
+        con.execute("INSERT INTO shared_pools VALUES(?,?,?,?,?)",
+                    (pool_id, name, 1, "uniform-slot-v1", self.clock()))
+        self._pool_event(con, pool_id, "pool_created")
+        return pool_id
 
     def list_shared_pools(self):
         with self._read_transaction() as con:
@@ -375,7 +380,7 @@ class SharedPoolMixin:
             self._pool_event(con, pool_id, "workspace_left", source=source, workspace=workspace)
         return {"membership": "revoked"}
 
-    def enroll_shared_node(self, code, node_id, executor_instance, profiles, *, accept_shared_data):
+    def enroll_shared_node(self, code, node_id, executor_instance, profiles, *, accept_shared_data, node_token=None):
         from .domain import _fail, _id, _text
         if type(accept_shared_data) is not bool or not accept_shared_data:
             _fail("sharing_consent_required", 403)
@@ -384,7 +389,10 @@ class SharedPoolMixin:
                 or len(set(profiles)) != len(profiles)
                 or any(p not in self.enabled_profiles for p in profiles)):
             _fail("invalid_node_profiles")
-        token = "brg_node_" + secrets.token_urlsafe(32)
+        if node_token is not None and (not isinstance(node_token, str)
+                or not re.fullmatch(r"brg_node_[A-Za-z0-9_-]{43}", node_token)):
+            _fail("invalid_node_token")
+        token = node_token or "brg_node_" + secrets.token_urlsafe(32)
         digest, code_digest = self._shared_hash(token), self._shared_hash(code)
         with self._transaction() as con:
             invite = con.execute("SELECT * FROM shared_invites WHERE code_hash=?", (code_digest,)).fetchone()
@@ -400,6 +408,9 @@ class SharedPoolMixin:
             if con.execute("SELECT 1 FROM shared_nodes WHERE pool_id=? AND node_id=? AND executor=?",
                            (invite["pool_id"], node_id, executor_instance)).fetchone():
                 _fail("node_already_registered", 409)
+            if node_token is not None and con.execute(
+                    "SELECT 1 FROM shared_node_credentials WHERE token_hash=?", (digest,)).fetchone():
+                _fail("node_credential_conflict", 409)
             now = self.clock()
             con.execute("INSERT INTO shared_nodes VALUES(?,?,?,?,?,?,?,NULL)",
                         (invite["pool_id"], node_id, executor_instance, "active", 1,
@@ -1316,6 +1327,9 @@ class SharedPoolMixin:
             return self._claim_view(con.execute("SELECT * FROM claims WHERE task_id=?", (task["id"],)).fetchone(),
                                     task["attempt_id"])
 
+    def _before_shared_start(self, con, scope, task_id):
+        pass
+
     def start_shared_execution(self, identity, assignment_id, claim_id):
         from .domain import _fail, _id
         with self._transaction() as con:
@@ -1336,6 +1350,7 @@ class SharedPoolMixin:
                 _fail("upload_only_claim", 409)
             if task["deadline"] <= self.clock():
                 _fail("task_expired", 409)
+            self._before_shared_start(con, scope, task["id"])
             occupied = con.execute("""SELECT t.* FROM attempts a JOIN tasks t ON t.id=a.task_id
                 WHERE a.start_grant_id IS NOT NULL AND t.id!=?
                 AND NOT EXISTS (SELECT 1 FROM shared_assignments sa WHERE sa.task_id=t.id)

@@ -5,12 +5,13 @@ import argparse
 from concurrent.futures import Future
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import sys
 import threading
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 
@@ -49,6 +50,22 @@ def _valid_details(value):
 class ProviderStatsClient:
     def __init__(self, config_path):
         self.config_path = Path(config_path)
+
+    def binding_page(self):
+        try:
+            address = json.loads(self.config_path.read_text(encoding="utf-8")).get("binding_page")
+        except (OSError, ValueError, AttributeError):
+            return None
+        return _binding_page(address)
+
+    def binding_settings(self):
+        try:
+            config = json.loads(self.config_path.read_text(encoding="utf-8"))
+            value = config.get("provider_binding_pool")
+            local = config.get("local_provider_binding_pool") is True
+        except (OSError, ValueError, AttributeError):
+            return None, False
+        return (value if isinstance(value, str) and value else None), local
 
     def fetch(self):
         try:
@@ -126,8 +143,25 @@ class _ProviderStatsSnapshot:
                 self.pending = None
 
 
-def render_page():
-    return """<!doctype html>
+def _binding_page(value):
+    if not isinstance(value, str):
+        return None
+    if value == "https://alchemy.aiself.vip/binding/":
+        return value
+    try:
+        parts = urlsplit(value)
+        if (parts.scheme == "http" and parts.hostname == "127.0.0.1" and parts.port
+                and not parts.username and not parts.password and parts.path == "/binding/"
+                and not parts.query and not parts.fragment
+                and value == f"http://127.0.0.1:{parts.port}/binding/"):
+            return value
+    except ValueError:
+        pass
+    return None
+
+
+def render_page(binding_url=None, *, local_binding=False):
+    page = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Sub2API Provider 生图统计</title>
@@ -144,6 +178,14 @@ h1{font-size:24px;margin:1px 0 5px}h2{font-size:18px;margin:0 0 10px}h3{font-siz
 .status[data-state=stale],.status[data-state=unavailable]{color:var(--amber)}
 .refresh{border:1px solid var(--line);border-radius:8px;padding:6px 12px;background:#fff;color:var(--blue);
 font:inherit;cursor:pointer}.refresh[aria-busy=true]{opacity:.65}
+.header-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.node-binding-link{display:inline-flex;align-items:center;min-height:32px;padding:5px 11px;
+border:1px solid var(--line);border-radius:9px;background:rgb(255 255 255 / .7);color:var(--blue);
+font-size:13px;font-weight:650;line-height:1.35;text-decoration:none}
+.node-binding-link:hover{background:#fff;text-decoration:underline}
+.node-binding-link:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+.node-binding-link[data-state=bound]{color:var(--green);background:#e6f5ef;border-color:#b2d7c6}
+.node-binding-link:is([data-state=pending],[data-state=unavailable]){color:var(--amber)}
 .metrics{display:grid;gap:10px;grid-template-columns:repeat(4,minmax(0,1fr))}.totals{grid-template-columns:repeat(3,minmax(0,1fr))}
 .metric{background:#f7f9fc;border:1px solid #e5ebf1;border-radius:10px;padding:10px 13px;overflow-wrap:anywhere}
 .metric span,.metric small{display:block;color:var(--muted);font-size:13px}
@@ -172,7 +214,8 @@ meter::-webkit-meter-optimum-value{background:var(--blue)}
 </style></head><body>
 <header>
   <div class="top"><div><div class="source">404token · gpt-image-2</div><h1>Sub2API 生图服务统计</h1></div>
-    <button type="button" id="refresh" class="refresh">立即刷新</button></div>
+    <div class="header-actions"><!-- binding-entry -->
+      <button type="button" id="refresh" class="refresh">立即刷新</button></div></div>
   <div class="top"><div><span id="status" class="status" role="status">正在读取</span>
     <span class="muted"> · 最后成功刷新 <time id="last-success">—</time></span><span id="provider-worker" class="muted"> · Worker 状态待读取</span></div>
     <span id="binding" class="muted"></span></div>
@@ -216,6 +259,13 @@ meter::-webkit-meter-optimum-value{background:var(--blue)}
 </main>
 <script src="/provider-stats.js" defer></script>
 </body></html>"""
+    address = _binding_page(binding_url)
+    if local_binding:
+        entry = ('<a id="node-binding-link" class="node-binding-link" href="/binding/" data-state="loading">'
+                 '<span id="node-binding-status" role="status">核验节点绑定…</span></a>')
+    else:
+        entry = f'<a class="node-binding-link" href="{address}">绑定节点</a>' if address else ""
+    return page.replace("<!-- binding-entry -->", entry)
 
 
 class _ProviderStatsServer(ThreadingHTTPServer):
@@ -223,11 +273,38 @@ class _ProviderStatsServer(ThreadingHTTPServer):
     allow_reuse_address = False
 
 
-def start_provider_stats_server(client, port=8767):
+def start_provider_stats_server(client, port=8767, *, alchemy_state=None, binding_state=None,
+                                binding_simulation=False):
     if type(port) is not int or not 0 <= port <= 65535:
         raise ValueError("Provider statistics port must be between 0 and 65535")
     script = Path(__file__).with_name("provider_stats.js").read_bytes()
-    page = render_page().encode("utf-8")
+    binding_page = client.binding_page() if isinstance(client, ProviderStatsClient) else None
+    binding = None
+    local_pool = None
+    binding_error = "专用节点池尚未配置。"
+    missing_binding_status = "unconfigured"
+    if alchemy_state is not None and binding_state is not None:
+        from render_bridge.provider_binding_desktop import BindingUnavailable, DesktopProviderBinding
+
+        endpoint, local = client.binding_settings()
+        if endpoint or local:
+            missing_binding_status = "unavailable"
+        if local and not endpoint and not binding_simulation:
+            from render_bridge.provider_binding_local import LOCAL_ORIGIN, LocalProviderBindingPool
+
+            local_state = client.config_path.parent / "provider-binding"
+            try:
+                local_pool = LocalProviderBindingPool(local_state / "pool", alchemy_state)
+                binding = DesktopProviderBinding(LOCAL_ORIGIN, alchemy_state, local_state / "node", transport=local_pool)
+            except (OSError, ValueError):
+                binding_error = "本机专用节点池暂不可用。"
+        elif endpoint and not local:
+            try:
+                binding = DesktopProviderBinding(endpoint, alchemy_state, binding_state, simulation=binding_simulation)
+            except (TypeError, ValueError):
+                binding_error = "专用节点池地址无效。"
+    has_binding_page = alchemy_state is not None and binding_state is not None
+    page = render_page(binding_page, local_binding=has_binding_page).encode("utf-8")
     snapshots = _ProviderStatsSnapshot(client)
 
     class Handler(BaseHTTPRequestHandler):
@@ -237,12 +314,61 @@ def start_provider_stats_server(client, port=8767):
         def log_message(self, format, *args):
             return
 
+        def _local_host(self):
+            return self.headers.get_all("Host") == [f"127.0.0.1:{self.server.server_port}"]
+
+        def _write(self, body, content_type, status=200):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "same-origin")
+            self.send_header("Content-Security-Policy",
+                             "default-src 'none'; script-src 'self'; connect-src 'self'; "
+                             "style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _binding_error(self, message, status=503):
+            body = ('<!doctype html><meta charset="utf-8"><title>404token 节点绑定</title>'
+                    f'<main><h1>404token 节点绑定</h1><p role="alert">{escape(message)}</p>'
+                    '<p><a href="/binding/">重新检查</a> · <a href="/">返回 404token 状态页</a></p></main>')
+            self._write(body.encode("utf-8"), "text/html; charset=utf-8", status)
+
+        def _redirect_binding(self, notice=""):
+            target = "/binding/"
+            if notice:
+                target += "?" + urlencode({"notice": notice})
+            self.send_response(303)
+            self.send_header("Location", target)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def do_GET(self):
-            expected_host = f"127.0.0.1:{self.server.server_port}"
-            if self.headers.get("Host", "").lower() != expected_host:
+            if not self._local_host():
                 self.send_error(403)
                 return
             path = urlsplit(self.path)
+            if has_binding_page and path.path == "/binding/" and not path.fragment:
+                if self.headers.get("Sec-Fetch-Site") == "cross-site":
+                    self.send_error(403)
+                    return
+                if binding is None:
+                    self._binding_error(binding_error)
+                    return
+                try:
+                    notice = parse_qs(path.query, max_num_fields=2).get("notice", [""])[0]
+                    body = binding.page(notice).encode("utf-8")
+                except BindingUnavailable as exc:
+                    self._binding_error(str(exc))
+                    return
+                except (httpx.HTTPError, OSError, KeyError, TypeError, ValueError):
+                    self._binding_error("暂时无法核验节点绑定。请检查 Alchemy 绑定或专用节点池连接。")
+                    return
+                self._write(body, "text/html; charset=utf-8")
+                return
             if path.query or path.fragment:
                 self.send_error(404)
                 return
@@ -255,21 +381,56 @@ def start_provider_stats_server(client, port=8767):
             elif path.path == "/api/provider-stats":
                 body = json.dumps(snapshots.read()).encode("utf-8")
                 content_type = "application/json; charset=utf-8"
+            elif has_binding_page and path.path == "/api/node-binding-status":
+                if self.headers.get("Sec-Fetch-Site") == "cross-site":
+                    self.send_error(403)
+                    return
+                state = missing_binding_status
+                if binding is not None:
+                    try:
+                        state = binding.status()
+                    except (BindingUnavailable, httpx.HTTPError, OSError, KeyError, TypeError, ValueError):
+                        state = "unavailable"
+                body = json.dumps({"state": state}).encode("utf-8")
+                content_type = "application/json; charset=utf-8"
             else:
                 self.send_error(404)
                 return
-            self.send_response(200)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Security-Policy",
-                             "default-src 'none'; script-src 'self'; connect-src 'self'; "
-                             "style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'")
-            self.end_headers()
-            self.wfile.write(body)
+            self._write(body, content_type)
 
-    server = _ProviderStatsServer(("127.0.0.1", port), Handler)
+        def do_POST(self):
+            if not self._local_host() or self.headers.get_all("Origin") != [f"http://127.0.0.1:{self.server.server_port}"]:
+                self.send_error(403)
+                return
+            if binding is None or self.path != "/binding/provider":
+                self.send_error(404)
+                return
+            lengths = self.headers.get_all("Content-Length") or []
+            if (self.headers.get("Content-Type", "").split(";", 1)[0].lower() != "application/x-www-form-urlencoded"
+                    or len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit()
+                    or len(lengths[0]) > 4 or not 0 < int(lengths[0]) <= 4096):
+                self.send_error(400)
+                return
+            self.connection.settimeout(5)
+            try:
+                notice = binding.submit(self.rfile.read(int(lengths[0])))
+            except PermissionError:
+                self.send_error(403)
+                return
+            except BindingUnavailable as exc:
+                self._binding_error(str(exc))
+                return
+            except (httpx.HTTPError, OSError, KeyError, TypeError, ValueError):
+                notice = "unavailable"
+            self._redirect_binding(notice)
+
+    try:
+        server = _ProviderStatsServer(("127.0.0.1", port), Handler)
+    except BaseException:
+        if local_pool is not None:
+            local_pool.shutdown()
+        raise
+    server.local_pool = local_pool
     thread = threading.Thread(target=server.serve_forever, name="provider-stats-viewer", daemon=True)
     thread.start()
     return server, thread, f"http://127.0.0.1:{server.server_port}/"
@@ -281,6 +442,8 @@ def stop_provider_stats_server(server, thread):
         server.server_close()
     if thread is not None:
         thread.join(timeout=2)
+    if server is not None and server.local_pool is not None:
+        server.local_pool.shutdown()
 
 
 @contextmanager
@@ -324,6 +487,9 @@ def main(argv=None):
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--port", type=int, default=8767)
     parser.add_argument("--owner-pid", type=int, help="Windows manager that started this viewer")
+    parser.add_argument("--alchemy-state", type=Path)
+    parser.add_argument("--binding-state", type=Path)
+    parser.add_argument("--binding-simulation", action="store_true")
     args = parser.parse_args(argv)
     if args.owner_pid is not None and (sys.platform != "win32" or args.owner_pid <= 0):
         parser.error("--owner-pid requires a positive Windows process ID")
@@ -331,7 +497,8 @@ def main(argv=None):
         if wait is not None and wait(0):
             return 0
         server, thread, _url = start_provider_stats_server(
-            ProviderStatsClient(args.config), args.port)
+            ProviderStatsClient(args.config), args.port, alchemy_state=args.alchemy_state,
+            binding_state=args.binding_state, binding_simulation=args.binding_simulation)
         try:
             if wait is None:
                 thread.join()

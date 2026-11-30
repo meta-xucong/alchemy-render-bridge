@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Threading.Tasks;
+using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.WinForms;
 
@@ -35,17 +36,24 @@ internal static class TestRenderBridgeLifecycle
 
     private static async Task CheckDashboard(WebView2 view, string element)
     {
+        await CheckPage(view, "!!document.getElementById('" + element + "')", element);
+    }
+
+    private static async Task CheckPage(WebView2 view, string condition, string label)
+    {
         var time = Stopwatch.StartNew();
         while (time.Elapsed < TimeSpan.FromSeconds(45))
         {
             if (view.CoreWebView2 != null)
             {
-                var result = await view.CoreWebView2.ExecuteScriptAsync("!!document.getElementById('" + element + "')");
+                var result = await view.CoreWebView2.ExecuteScriptAsync(condition);
                 if (result == "true") return;
             }
             await Task.Delay(200);
         }
-        throw new InvalidOperationException("The dashboard never loaded: " + element);
+        string state = view.CoreWebView2 == null ? "" : await view.CoreWebView2.ExecuteScriptAsync(
+            "document.querySelector('[role=alert]')?.textContent || document.title");
+        throw new InvalidOperationException("The dashboard never loaded: " + label + " (" + state + ")");
     }
 
     [STAThread]
@@ -55,7 +63,7 @@ internal static class TestRenderBridgeLifecycle
         Application.SetCompatibleTextRenderingDefault(false);
         string folder = AppDomain.CurrentDomain.BaseDirectory;
         var profile = File.ReadAllText(Path.Combine(folder, "takeover.json"));
-        var config = new System.Web.Script.Serialization.JavaScriptSerializer().DeserializeObject(profile) as System.Collections.IDictionary;
+        var config = new JavaScriptSerializer().DeserializeObject(profile) as System.Collections.IDictionary;
         if (!Object.Equals(config["Mode"], "simulation")) return 2;
         Type type = Assembly.LoadFrom(Path.Combine(folder, "RenderBridge.exe")).GetType("RenderBridgeLauncher", true);
         var flags = BindingFlags.Instance | BindingFlags.NonPublic;
@@ -84,6 +92,30 @@ internal static class TestRenderBridgeLifecycle
                     var provider = (Button)type.GetField("sub2ApiPageButton", flags).GetValue(window);
                     provider.PerformClick();
                     await CheckDashboard(view, "provider-worker");
+                    if (args.Length > 1)
+                    {
+                        const string link = "document.querySelector('a[href=\"/binding/\"]')";
+                        await CheckPage(view, "!!" + link, "provider binding entry");
+                        await view.CoreWebView2.ExecuteScriptAsync(link + ".click()");
+                        const string form = "document.querySelector('form[action=\"/binding/provider\"]')";
+                        if (args[1] == "enroll")
+                        {
+                            await CheckDashboard(view, "node-code");
+                            var code = new JavaScriptSerializer().Serialize(File.ReadAllText(args[2]).Trim());
+                            await view.CoreWebView2.ExecuteScriptAsync(
+                                "document.getElementById('node-code').value=" + code + ";" +
+                                form + ".querySelector('[name=consent]').checked=true;" + form + ".requestSubmit()");
+                            await CheckPage(view, "!!" + form + " && !document.getElementById('node-code')", "interrupted enrollment");
+                        }
+                        else
+                        {
+                            await CheckPage(view, "!!" + form + " && !document.getElementById('node-code')", "resume without node code");
+                            await view.CoreWebView2.ExecuteScriptAsync(form + ".requestSubmit()");
+                            await CheckPage(view, "!!document.querySelector('p.success')", "confirmed binding");
+                            view.CoreWebView2.Reload();
+                            await CheckPage(view, "!!document.querySelector('p.success')", "confirmed binding after refresh");
+                        }
+                    }
                     window.Close();
                     if (window.Visible || window.IsDisposed || !tray.Visible)
                         throw new InvalidOperationException("The window close button must hide to the tray.");

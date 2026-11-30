@@ -13,6 +13,8 @@ takeover.json
 provider-stats.json
 profile-import.lock
 takeover.json.new
+codex-account-pool.json
+codex-account-pull.json
 # Python / tooling
 __pycache__/
 *.py[cod]
