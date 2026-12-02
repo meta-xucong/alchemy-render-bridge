@@ -2,31 +2,75 @@
 
 一个窗口管理 Alchemy 和 404token / Sub2API 两条线路。打开管理器后，两条 Worker 自动连接并重试。每条线路一次只处理一笔，两条可以同时工作。
 
+## 新电脑首次使用
+
+以下步骤适用于已经写入 404token 专用池地址的 Windows x64 安装包。第二台及后续电脑使用同一个原始 ZIP，每台分别申请、登记并绑定自己的 Alchemy 节点。
+
+1. 在目标电脑完整解压 ZIP，双击 `RenderBridge.exe`。首次运行引导自动检查环境。包内提供 Python 3.12、锁定的 Worker 依赖和 WebView2 离线安装器。已有 WebView2 会直接复用，Python 环境保存在当前用户的 `%LOCALAPPDATA%\RenderBridge\Runtime`。
+2. 在该电脑安装 Codex CLI。引导中点「登录 Codex」，用该电脑接单时使用的账号登录。Codex CLI 和登录会话由用户在目标电脑准备。r3 单机回传使用的 CLI 版本为 `0.163.0`。
+3. 在 Alchemy 页面为这台电脑申请节点，按页面提供的步骤在这台电脑完成节点登记和账号绑定。回到引导，点「继续使用 Alchemy 节点」。引导优先读取本机默认位置的节点配置。如果打开文件选择窗口，选择这台电脑已有 Alchemy 线路的 `takeover.json`。
+4. 打开「404token / Sub2API」页面，等待显示「节点已绑定」并确认 Codex 账号可用。继续使用 Alchemy 节点即授权这台电脑接收专用池任务。404token 节点会自动登记，无需另填 Token、邀请码或 Provider 地址。
+
+在不同电脑之间传递原始 ZIP 即可。各自的 `takeover.json`、节点状态目录和 Codex 登录凭据留在本机。更换或增加电脑时重复以上步骤。同一专用池中的电脑可分别接单，管理员可用每笔任务的执行节点和交付回执核对。
+
+## 日常运行
+
 工具栏单独显示 Codex 账号状态。Worker 会在接单前用现有登录检查账号和普通用量权限。未登录、使用受限或暂时无法核验时暂停拉取新任务，已经接到的任务继续收尾。登录后账号检查通过会自动恢复接单。
 
 点击 × 收进托盘，Worker 继续运行。双击托盘图标恢复窗口。选择托盘菜单中的「退出 RenderBridge」会停止接新任务，等待本管理器启动的 Worker 完成已接任务，然后关闭 Worker、本机统计服务和管理器。
 
+如果 404token 停在「已绑定 · 待核验」，先确认这台电脑在 Alchemy 侧的账号绑定可用，再检查网络及 Codex 登录状态。节点登记和回图都需要联网。
+
 ## 构建 Windows x64 安装包
 
-在仓库的 Git 克隆中使用 Windows PowerShell 5.1、Git 和 x64 .NET Framework 编译器。构建脚本从 NuGet 下载固定版本的 WebView2 SDK 并验证 SHA-256。
+在 Git 克隆中使用 Windows PowerShell 5.1、Git、x64 .NET Framework 编译器和 CPython 3.12 x64。下载 [Python 3.12.10 Windows embeddable package (64-bit)](https://www.python.org/downloads/release/python-31210/) 和 [Microsoft Evergreen Standalone Installer x64](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。
 
-    .\launcher\Build-RenderBridge.ps1
+    python -m pip --isolated download --only-binary=:all: --require-hashes -r requirements-runtime.txt --dest .\wheels
+    .\launcher\Build-RenderBridge.ps1 -BuildPython (Get-Command python.exe).Source -PythonEmbedZip .\python-3.12.10-embed-amd64.zip -WebView2OfflineInstaller .\MicrosoftEdgeWebView2RuntimeInstallerX64.exe -WheelDirectory .\wheels
 
-输出 `dist/RenderBridge-v1.1-win-x64.zip` 。ZIP 包含管理器、Logo、两条 Worker 的 Python 源码以及锁定的运行时依赖清单。安装包所在 Windows 需要 WebView2 Runtime 和 Python 3.12 环境。
+构建验证 Python 和 WebView2 安装器的固定 SHA-256、Microsoft 安装器签名和锁定的 Windows wheels。微软下载链接会滚动更新，要升级随包 WebView2 时应核对下载的 x64 完整安装器，再更新构建脚本中的哈希并重复验收。可通过 `-VerifiedSdkPackage` 使用已核验的 SDK 文件，默认从 NuGet 获取固定版本。输出的 ZIP 包含管理器、两条 Worker、独立引导和两个离线运行时文件。构建输出整个 ZIP 的 SHA-256。
 
 两条 Worker 都从同一次提交的 `src/render_bridge` 构建。打包脚本分别应用 `worker-patches/pool.patch` 和 `worker-patches/pull.patch` ，保留 Alchemy 的 `f6a96273` 引用图片版本以及 404token 的 `20261129-fast-upload-retry` 版本的行为。修改公共源码或线路补丁后，重新打包并运行下方模拟验收。包内的 `source-revision.txt` 记录构建时的提交。
 
-## 复用现有绑定
+## 同一台电脑升级
 
-解压到新目录，使用同一个 Windows 用户。可复用原配置的 Python 环境，也可以准备一个填写给 `-Python` 的新环境。
+先从托盘退出旧管理器并等待在途任务完成。将新包解压至新目录，在同一 Windows 用户下从引导复用本机 Alchemy 节点或导入旧管理器的本机配置。也可执行脚本导入。
 
-    py -3.12 -m venv .venv
-    .\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements-runtime.txt
-    .\Import-RenderBridgeProfile.ps1 -ExistingProfile 'X:\原管理器\takeover.json' -Python (Resolve-Path .\.venv\Scripts\python.exe).Path
+    $python = .\Prepare-RenderBridgeRuntime.ps1
+    .\Import-RenderBridgeProfile.ps1 -ExistingProfile 'X:\原管理器\takeover.json' -Python $python
 
-导入会读取现有配置，把两条线路的 Worker 源码路径指向新包，继续引用现有状态目录、绑定文件和 Codex 会话。导入生成的 `takeover.json` 和 `provider-stats.json` 只在本机使用。等原管理器处理完任务并从托盘退出后，再打开新目录里的 `RenderBridge.exe` 。
+导入生成的 `takeover.json` 只在本机使用。完成后运行新目录里的 `RenderBridge.exe`。
 
 ## 404token 节点绑定
+
+### 自动登记到一个服务端池
+
+管理员在可信的 HTTPS 入口下运行同一个 Provider 服务，可以使用独立域名或同一域名下的 `/renderbridge-pool`。
+404token/Sub2API 的唯一 Provider 指向该池的图片接口。服务端运行命令：
+
+    uvicorn render_bridge.provider_pool_api:configured_app --factory --host 127.0.0.1 --port 8787
+
+服务读取 `RENDERBRIDGE_PROVIDER_` 前缀的 `STATE_DIR`、`API_TOKEN`、`CONTROL_TOKEN`、
+`REWARD_READ_TOKEN`。`STATE_DIR` 必须是专用的绝对路径。启用自动登记时设置
+`RENDERBRIDGE_PROVIDER_AUTO_BINDING=1`。仅自动登记的服务直接通过官方 Alchemy Bridge 核验节点与账号归属。
+如果需要兼容原来的手工绑定，配置 `ALCHEMY_STATUS_SECRET`，并使它与 Alchemy 归属查询接口约定的签名密钥匹配。
+`RENDERBRIDGE_PROVIDER_CONFIRMATION_SECONDS` 控制首次任务交接的窗口，默认 1.5 秒，最大 2 秒。r3 自动登记节点取到任务后，获得一次 30 秒的预检和开工窗口，真正开始执行仍需开工许可。`RENDERBRIDGE_PROVIDER_COMPLETION_TIMEOUT` 控制图片接口等待总时长，默认 180 秒，最大 600 秒。
+
+安装包构建时可通过 `-ProviderPoolOrigin 'https://404token.xyz/renderbridge-pool'` 写入经过确认的服务地址。
+已有包可运行：
+
+    .\Import-RenderBridgeProfile.ps1 -ExistingProfile 'X:\本机Alchemy配置\takeover.json' -Python $python -ProviderPoolBindingUrl 'https://专用域名' -AutomaticProviderBinding
+
+自动模式使用官方 Alchemy Bridge 核验本机节点和账号归属。404token 节点凭据由本机设备密钥派生，
+服务端只保存凭据哈希。登记和续期使用相同身份。账号核验失效后最多 60 秒停止新派单，已开始的任务
+仍可完成回传。正式切换前先让旧 Worker 收尾。此模式的 404token 页展示本机节点状态和执行次数。
+
+构建未提交的验收预览时使用 `-IncludeWorkingTreeWorkerChanges`，包内会记录 Worker 源码底座和
+补丁哈希。
+
+截至 2026-12-03，r3 已在专用池完成一台 Windows 实机的 Alchemy 绑定、404token 自动登记、接单及真实图片回传。使用同一请求键重新读取时得到 HTTP 200，返回图片与本机原图一致。双机实测待验收，现有 Provider 继续走原线路。
+
+### 手动绑定
 
 打开「404token / Sub2API」页面，点击「绑定节点」。管理器使用原 Alchemy 节点凭据向专用 RenderBridge 节点池核验当前账号。核验成功后，首次登记需要管理员为该节点签发的一次性码。节点码已消费时，重启管理器后点击「继续绑定」即可恢复。
 
@@ -36,7 +80,7 @@
 
 ## 模拟验收
 
-在仓库根目录用可运行 WinForms 和 WebView2 的 Windows 桌面会话执行。提供装好 `requirements-runtime.txt` 的 Python 3.12 环境。
+在仓库根目录用可运行 WinForms 和 WebView2 的 Windows 桌面会话执行。使用离线引导返回的 Python 路径可同时验收包内运行时。
 
     .\launcher\Test-RenderBridgePackage.ps1 -Zip .\dist\RenderBridge-v1.1-win-x64.zip -Python 'X:\venv\Scripts\python.exe' -OutputDirectory .\dist\simulation
 

@@ -2,7 +2,7 @@
 
 An optional API-based bridge between Alchemy applications and local rendering tools.
 
-Windows desktop package: [build the manager and both workers, import existing bindings, and run the simulated acceptance test](launcher/README.md).
+Windows 桌面版 [安装和使用说明](launcher/README.md#新电脑首次使用)涵盖离线环境、Alchemy 节点登记和 404token 自动接入。维护者可查看[打包和验收方法](launcher/README.md#构建-windows-x64-安装包)。
 
 Remote VPS-source adaptation: [bounded storage and HTTPS runbook](docs/implementation/REMOTE_SOURCE_READINESS.md). This is optional configuration; existing local defaults remain unchanged.
 

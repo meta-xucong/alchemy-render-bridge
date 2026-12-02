@@ -411,27 +411,27 @@ class SharedPoolMixin:
             if node_token is not None and con.execute(
                     "SELECT 1 FROM shared_node_credentials WHERE token_hash=?", (digest,)).fetchone():
                 _fail("node_credential_conflict", 409)
-            now = self.clock()
-            con.execute("INSERT INTO shared_nodes VALUES(?,?,?,?,?,?,?,NULL)",
-                        (invite["pool_id"], node_id, executor_instance, "active", 1,
-                         json.dumps(profiles), now))
             metadata = con.execute("SELECT provider_ref FROM shared_invite_metadata WHERE code_hash=?",
                                    (code_digest,)).fetchone()
+            now = self.clock()
+            self._register_shared_node(con, invite["pool_id"], node_id, executor_instance, profiles,
+                                       digest, now, metadata["provider_ref"] if metadata else None)
             if metadata is not None:
-                con.execute("INSERT INTO shared_node_metadata VALUES(?,?,?,?)",
-                            (invite["pool_id"], node_id, executor_instance, metadata["provider_ref"]))
                 con.execute("DELETE FROM shared_invite_metadata WHERE code_hash=?", (code_digest,))
-            con.execute("INSERT INTO shared_node_credentials VALUES(?,?,?,?,?,NULL)",
-                        (digest, invite["pool_id"], node_id, executor_instance, now))
-            pool_scope = self._pool_scope(invite["pool_id"])
-            src, ws = self._scope(pool_scope)
-            con.execute("INSERT OR IGNORE INTO node_registry VALUES(?,?,?,?,1)",
-                        (src, ws, node_id, executor_instance))
             con.execute("UPDATE shared_invites SET consumed=?,consumed_by=? WHERE code_hash=?",
                         (now, f"{node_id}/{executor_instance}", code_digest))
-            self._pool_event(con, invite["pool_id"], "node_paired", node_id=node_id)
         return {"node_id": node_id, "executor_instance": executor_instance,
                 "pool_id": invite["pool_id"], "node_token": token, "shown_once": True}
+
+    def _register_shared_node(self, con, pool_id, node_id, executor, profiles, token_hash, now, provider_ref):
+        con.execute("INSERT INTO shared_nodes VALUES(?,?,?,?,?,?,?,NULL)",
+                    (pool_id, node_id, executor, "active", 1, json.dumps(profiles), now))
+        if provider_ref is not None:
+            con.execute("INSERT INTO shared_node_metadata VALUES(?,?,?,?)", (pool_id, node_id, executor, provider_ref))
+        con.execute("INSERT INTO shared_node_credentials VALUES(?,?,?,?,?,NULL)", (token_hash, pool_id, node_id, executor, now))
+        source, workspace = self._scope(self._pool_scope(pool_id))
+        con.execute("INSERT OR IGNORE INTO node_registry VALUES(?,?,?,?,1)", (source, workspace, node_id, executor))
+        self._pool_event(con, pool_id, "node_paired", node_id=node_id)
 
     def shared_node_from_token(self, token):
         digest = self._shared_hash(token)

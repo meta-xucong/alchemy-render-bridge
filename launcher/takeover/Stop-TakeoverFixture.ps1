@@ -1,8 +1,12 @@
 param([Parameter(Mandatory)][string]$FixtureRoot, [switch]$ReportOnly)
 $ErrorActionPreference = 'Stop'
 $path = (Resolve-Path -LiteralPath $FixtureRoot).Path
-if (!(Test-Path -LiteralPath (Join-Path $path 'manager/workers/pool/src/sitecustomize.py')) -or
-    !(Test-Path -LiteralPath (Join-Path $path 'manager/workers/pull/src/sitecustomize.py'))) {
+$marker = Join-Path $path '.renderbridge-simulation'
+$profilePath = Join-Path $path 'manager/takeover.json'
+if (!(Test-Path -LiteralPath $marker -PathType Leaf) -or
+    (Get-Content -LiteralPath $marker -Raw) -cne 'synthetic-loopback-only' -or
+    !(Test-Path -LiteralPath $profilePath -PathType Leaf) -or
+    (Get-Content -LiteralPath $profilePath -Raw | ConvertFrom-Json).Mode -cne 'simulation') {
     throw 'Missing simulation fixture'
 }
 $wanted = @((Join-Path $path 'pool-worker'),(Join-Path $path 'pull-worker'))

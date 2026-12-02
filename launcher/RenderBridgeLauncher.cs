@@ -65,7 +65,9 @@ internal sealed class RenderBridgeLauncher : Form
         var statusAddress = new Uri(alchemy.StatusUrl);
         alchemyStatusPort = statusAddress.Port;
         LocalStatusPageUrl = statusAddress.GetLeftPart(UriPartial.Authority) + "/";
-        ProviderStatsPageUrl = "http://127.0.0.1:" + takeover.ProviderViewerPort + "/";
+        ProviderStatsPageUrl = takeover.ProviderRoute.AutomaticProviderBinding
+            ? new Uri(takeover.ProviderRoute.StatusUrl).GetLeftPart(UriPartial.Authority) + "/"
+            : "http://127.0.0.1:" + takeover.ProviderViewerPort + "/";
 #endif
         stackStartupScript = Path.Combine(deploymentDirectory, "Start-Primary-Bridge-Stack.ps1");
         nodeAgentStartupScript = Path.Combine(
@@ -259,6 +261,9 @@ internal sealed class RenderBridgeLauncher : Form
             RefreshCodexAccountStatus();
             if (pageInitialized && !showingProviderStatsPage && alchemyStatusListening != listening)
                 OpenAlchemyStatusPage(listening);
+            if (pageInitialized && showingProviderStatsPage && showingStatusUnavailable &&
+                takeover.ProviderRoute.AutomaticProviderBinding && IsProviderStatsViewerListening())
+                ShowProviderStatsPage();
             if (!nodeStartPending && DateTime.UtcNow >= nextWorkerCheck)
                 await StartManagedWorkersAsync(null, true);
 #else
@@ -542,6 +547,13 @@ internal sealed class RenderBridgeLauncher : Form
             return;
         }
 
+#if TAKEOVER_V11
+        if (showingProviderStatsPage && takeover.ProviderRoute.AutomaticProviderBinding)
+        {
+            pageStatus.Text = "404token 本机节点状态已加载。";
+            return;
+        }
+#endif
         pageStatus.Text = showingProviderStatsPage
             ? "404token Provider 聚合统计页已加载；成功数按图片响应回执统计。"
             : "Alchemy 状态页已加载；统计来自本机 SharedPool Node Agent。";
@@ -684,9 +696,12 @@ internal sealed class RenderBridgeLauncher : Form
 
     private void ShowStatusUnavailable(bool alchemyStopped = false)
     {
-        string title = showingProviderStatsPage ? "Sub2API 生图服务统计" : "Alchemy 节点";
-        string heading = alchemyStopped ? "正在连接 Alchemy" : "状态暂不可用";
-        string details = showingProviderStatsPage
+        bool automaticProvider = showingProviderStatsPage && takeover.ProviderRoute.AutomaticProviderBinding;
+        string title = automaticProvider ? "404token 节点" : showingProviderStatsPage ? "Sub2API 生图服务统计" : "Alchemy 节点";
+        string heading = automaticProvider ? "正在准备 404token 节点" : alchemyStopped ? "正在连接 Alchemy" : "状态暂不可用";
+        string details = automaticProvider
+            ? "完成 Alchemy 账号绑定后，RenderBridge 会自动向 404token 服务登记并连接。"
+            : showingProviderStatsPage
             ? "暂时无法读取 404token 统计。点击工具栏中的「刷新状态」重试。"
             : alchemyStopped
                 ? "Worker 就绪后会自动打开状态页。连接中断时，管理器会继续重试。"
@@ -722,6 +737,10 @@ internal sealed class RenderBridgeLauncher : Form
     private async Task<bool> EnsureProviderStatsViewerAsync()
     {
         if (exiting) return false;
+#if TAKEOVER_V11
+        if (takeover.ProviderRoute.AutomaticProviderBinding)
+            return IsProviderStatsViewerListening() && (await takeover.ReadStatusAsync(takeover.ProviderRoute)).StatusReceived;
+#endif
         if (IsProviderStatsViewerListening()) return true;
 #if TAKEOVER_V11
         try
@@ -1070,9 +1089,32 @@ internal sealed class RenderBridgeLauncher : Form
 #if TAKEOVER_V11
             if (!File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "takeover.json")))
             {
-                MessageBox.Show("请先从安装包目录运行 Import-RenderBridgeProfile.ps1 导入现有配置。",
-                    "RenderBridge 尚未配置", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
+                bool setupOwner;
+                using (var setupLock = new Mutex(true, InstanceName + ".FirstRun", out setupOwner))
+                {
+                    if (!setupOwner)
+                    {
+                        MessageBox.Show("首次运行引导已经打开，请在引导窗口中继续。", "RenderBridge", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        return;
+                    }
+                    string setup = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "FirstRunSetup.ps1");
+                    if (!File.Exists(setup))
+                        throw new FileNotFoundException("缺少首次运行引导程序，请重新解压完整安装包。", setup);
+                    var info = new ProcessStartInfo {
+                        FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),
+                            @"WindowsPowerShell\v1.0\powershell.exe"),
+                        Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -File \"" + setup + "\"",
+                        WorkingDirectory = AppDomain.CurrentDomain.BaseDirectory,
+                        UseShellExecute = false, CreateNoWindow = true
+                    };
+                    using (var wizard = Process.Start(info))
+                    {
+                        if (wizard == null) throw new InvalidOperationException("无法启动首次运行引导程序。");
+                        wizard.WaitForExit();
+                        if (wizard.ExitCode != 0 || !File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "takeover.json")))
+                            return;
+                    }
+                }
             }
 #endif
             using (EventWaitHandle showRequest = new EventWaitHandle(false, EventResetMode.AutoReset, InstanceName + ".Show"))

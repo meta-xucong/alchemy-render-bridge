@@ -13,10 +13,12 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
-from .agent.client import validated_url
+from .agent.pool_client import validated_pool_url
 from .agent.pool_node import _load_enrollment, ensure_provider_enrollment
 from .provider_binding_ui import BindingSession, MESSAGES, PAIR, render_binding
-from .provider_pool import PROFILE
+from .provider_pool import PROFILE, automatic_node_id
+from .shared_pool import SharedNodeIdentity
+from .account_binding import ALCHEMY_BRIDGE_API
 
 
 class BindingUnavailable(Exception):
@@ -60,7 +62,7 @@ def _recovery_key(root, *, create):
 
 class DesktopProviderBinding:
     def __init__(self, endpoint, alchemy_state, state_dir, *, simulation=False, transport=None):
-        self.endpoint = validated_url(endpoint)
+        self.endpoint = validated_pool_url(endpoint)
         address = urlsplit(self.endpoint)
         if simulation:
             if address.scheme != "http" or address.hostname != "127.0.0.1":
@@ -75,6 +77,39 @@ class DesktopProviderBinding:
     def _client(self):
         return httpx.Client(base_url=self.endpoint, timeout=6, trust_env=False, follow_redirects=False,
                             transport=self.transport)
+
+    def automatic_enroll(self, *, simulation=False):
+        """Register or refresh this device with the central provider after local opt-in."""
+        with self.lock, self._client() as client:
+            parent = _load_enrollment(self.alchemy_state)
+            if not simulation and parent["url"] != ALCHEMY_BRIDGE_API:
+                raise BindingUnavailable("自动绑定需要已登记的官方 Alchemy 节点。")
+            identity = SharedNodeIdentity(parent["pool_id"], parent["node_id"], parent["executor_instance"])
+            node_id = automatic_node_id(identity)
+            context = json.dumps([self.endpoint, identity.pool_id, identity.node_id, identity.executor_instance],
+                                 separators=(",", ":")).encode("utf-8")
+            token = "brg_node_" + base64.urlsafe_b64encode(
+                digest(_recovery_key(self.state_dir, create=True), b"renderbridge-provider-auto-v1\x00" + context,
+                       "sha256")).decode("ascii").rstrip("=")
+            path = self.state_dir / "shared-node.json"
+            prior = _load_enrollment(self.state_dir) if path.exists() or path.is_symlink() else None
+            if prior and (prior["url"], prior["node_id"], prior["executor_instance"], prior["node_token"]) != (
+                    self.endpoint, node_id, identity.executor_instance, token):
+                raise BindingUnavailable("已有 404token 登记与当前设备不一致。")
+            reply = client.post(PAIR + "/binding/auto-enroll", json={"consent": True}, headers={
+                "X-Alchemy-Node-Token": parent["node_token"], "Authorization": "Bearer " + token})
+            if reply.status_code in (401, 403, 404, 409, 503):
+                raise BindingUnavailable("等待 Alchemy 绑定或 404token 服务端开通自动登记。")
+            reply.raise_for_status()
+            data = reply.json()
+            if (data["enabled"] is not True or data["node_id"] != node_id
+                    or data["executor_instance"] != identity.executor_instance
+                    or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", data["pool_id"])):
+                raise BindingUnavailable("404token 返回的登记身份与本机不一致。")
+            ensure_provider_enrollment(self.state_dir, {
+                "url": self.endpoint, "pool_id": data["pool_id"], "node_id": node_id,
+                "executor_instance": identity.executor_instance, "profiles": [PROFILE], "node_token": token,
+            })
 
     @staticmethod
     def _headers(session):

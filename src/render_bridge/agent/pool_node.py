@@ -256,7 +256,8 @@ def run(url, state_dir, config_path, interval, retention_seconds=86400,
     if type(status_port) is not int or not 0 <= status_port <= 65535:
         raise ValueError("Local status port must be between 0 and 65535")
     state = _load_enrollment(state_dir)
-    endpoint = validated_url(url or state["url"])
+    from .pool_client import validated_pool_url
+    endpoint = validated_pool_url(url or state["url"])
     if endpoint != state["url"]:
         raise ValueError("Endpoint differs from the enrolled Bridge")
     token = state["node_token"]
