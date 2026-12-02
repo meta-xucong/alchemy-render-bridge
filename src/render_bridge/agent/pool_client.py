@@ -1,14 +1,26 @@
 """Node Agent HTTP adapter for assignment-scoped shared-pool APIs."""
 from __future__ import annotations
 
-from .client import HttpNodeClient
+from urllib.parse import urlsplit, urlunsplit
+
+from .client import HttpNodeClient, validated_url
+
+
+def validated_pool_url(url: str) -> str:
+    parts = urlsplit(url)
+    if parts.scheme == "https" and parts.path in ("/renderbridge-pool", "/renderbridge-pool/"):
+        origin = validated_url(urlunsplit(parts._replace(path="")))
+        return origin + "/renderbridge-pool"
+    return validated_url(url)
 
 
 class PoolNodeHTTPClient(HttpNodeClient):
     prefix = "/bridge/node/v2"
 
     def __init__(self, url: str, token: str, *, transport=None):
-        super().__init__(url, token, transport=transport)
+        endpoint = urlsplit(validated_pool_url(url))
+        super().__init__(urlunsplit(endpoint._replace(path="")), token, transport=transport)
+        self.prefix = endpoint.path + self.prefix
         self._assignments: dict[str, str] = {}
         self._uploads: dict[str, str] = {}
 
@@ -40,6 +52,13 @@ class PoolNodeHTTPClient(HttpNodeClient):
 
     def next_task(self):
         assignment = self.request("GET", "/tasks/next", timeout=5).json().get("assignment")
+        return self._remember_offer(assignment)
+
+    def next_provider_task(self):
+        offer = self.request("POST", "/provider-offers/next", timeout=5).json()
+        return self._remember_offer(offer.get("assignment"))
+
+    def _remember_offer(self, assignment):
         if not assignment:
             return None
         task_id, assignment_id = assignment.get("task_id"), assignment.get("assignment_id")

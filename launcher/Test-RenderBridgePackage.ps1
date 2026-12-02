@@ -27,7 +27,10 @@ if ($LASTEXITCODE) { throw 'Lifecycle harness compilation failed.' }
 $oldSource = $env:PYTHONPATH
 try {
     $env:PYTHONPATH = Join-Path $package 'workers/pull/src'
-    & $pythonPath -B (Join-Path $PSScriptRoot 'takeover/acceptance.py') (Join-Path $root 'fixture') $package $harness
+    # The embeddable interpreter ignores PYTHONPATH. Keep the fixture usable with
+    # both the packaged interpreter and a conventional developer Python.
+    $bootstrap = 'import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); script = sys.argv.pop(1); runpy.run_path(script, run_name=''__main__'')'
+    & $pythonPath -B -c $bootstrap $env:PYTHONPATH (Join-Path $PSScriptRoot 'takeover/acceptance.py') (Join-Path $root 'fixture') $package $harness
     if ($LASTEXITCODE) { throw "Package simulation failed. See $root." }
 } finally {
     $env:PYTHONPATH = $oldSource

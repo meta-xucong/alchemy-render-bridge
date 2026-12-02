@@ -969,7 +969,7 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
                 _fail("not_found", 404)
             return self._task_view(con, row)
 
-    def withdraw_before_start(self, scope, task_id, payload):
+    def withdraw_before_start(self, scope, task_id, payload, *, guard=None):
         """Permanent proof-bearing fence, serialized with both kinds of start grant."""
         _object(payload, ('schema_version', 'withdrawal_key', 'origin_key', 'attempt_id', 'task_digest'))
         if payload['schema_version'] != '1':
@@ -998,6 +998,8 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
                     or con.execute('SELECT 1 FROM receipts WHERE task_id=?', (task_id,)).fetchone()
                     or con.execute('SELECT 1 FROM uploads WHERE task_id=?', (task_id,)).fetchone()):
                 _fail('withdrawal_not_safe', 409)
+            if guard is not None:
+                guard(con, task)
             proof = {'schema_version': '1', 'status': 'withdrawn_before_start',
                      'withdrawal_key': payload['withdrawal_key'], 'withdrawal_ref': _id('withdrawal'),
                      'task_id': task_id, 'origin_key': task['origin_key'],

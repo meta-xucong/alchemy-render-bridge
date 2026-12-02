@@ -89,6 +89,7 @@ def queue(s, scope, names):
 
 def test(root, payload, harness):
     root.mkdir()
+    (root / '.renderbridge-simulation').write_text('synthetic-loopback-only', encoding='ascii')
     package = root / 'manager'
     for config in ('takeover.json', 'provider-stats.json'):
         if (payload / config).exists():
@@ -97,12 +98,13 @@ def test(root, payload, harness):
     shutil.copy2(harness, package / harness.name)
     sources = [package / 'workers' / kind / 'src' for kind in ('pool', 'pull')]
     for source in sources:
-        (source / 'sitecustomize.py').write_text("""
-from __future__ import annotations
-import json
-from pathlib import Path
+        # Instrument only the synthetic executor in the copied fixture. This
+        # also works with the embedded interpreter, which never imports site.
+        fixture_executor = source / 'render_bridge' / 'executors' / 'fake.py'
+        with fixture_executor.open('a', encoding='utf-8') as stream:
+            stream.write("""
+
 import time
-from render_bridge.executors.fake import FakeExecutor
 
 original = FakeExecutor.execute
 
@@ -120,7 +122,7 @@ def timed(self, request):
         record('end')
 
 FakeExecutor.execute = timed
-""", encoding='utf-8')
+""")
     states = [root / 'pool-worker', root / 'pull-worker']
     for state in states:
         state.mkdir()

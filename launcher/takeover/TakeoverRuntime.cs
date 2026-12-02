@@ -38,6 +38,9 @@ internal sealed class TakeoverProfile
         if (String.Equals(Path.GetFullPath(profile.Routes[0].StateDir).TrimEnd('\\'),
                           Path.GetFullPath(profile.Routes[1].StateDir).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("两条线路必须使用各自的状态目录。");
+        if (profile.Routes.Any(route => route.AutomaticProviderBinding) &&
+            new Uri(profile.Routes[0].StatusUrl).Port == new Uri(profile.Routes[1].StatusUrl).Port)
+            throw new InvalidDataException("两条线路必须使用不同的本机状态端口。");
         return profile;
     }
 
@@ -64,10 +67,12 @@ internal sealed class RouteProfile
     public string BindingId { get; set; }
     public double IntervalSeconds { get; set; }
     public bool FastUploadRetry { get; set; }
+    public bool AutomaticProviderBinding { get; set; }
 
     internal string Name { get { return Kind == "pool" ? "Alchemy RenderBridge" : "404token Sub2API"; } }
-    internal string Module { get { return "render_bridge.agent." + (Kind == "pool" ? "pool_node" : "hatchet_sidecar"); } }
-    internal string Command { get { return Kind == "pool" ? "run" : "pull-worker"; } }
+    internal bool SharedWorker { get { return Kind == "pool" || AutomaticProviderBinding; } }
+    internal string Module { get { return "render_bridge.agent." + (SharedWorker ? "pool_node" : "hatchet_sidecar"); } }
+    internal string Command { get { return SharedWorker ? "run" : "pull-worker"; } }
 
     internal void Validate(bool simulation)
     {
@@ -76,10 +81,19 @@ internal sealed class RouteProfile
             throw new InvalidDataException("轮询间隔无效。");
 
         var status = Endpoint(StatusUrl);
-        if (Kind == "pool")
+        if (AutomaticProviderBinding)
+        {
+            var provider = Endpoint(BridgeUrl);
+            if (Kind != "pull" || simulation || provider.Scheme != "https" ||
+                (provider.AbsolutePath != "/" && provider.AbsolutePath != "/renderbridge-pool") ||
+                !String.IsNullOrEmpty(NodeTokenFile) || !String.IsNullOrEmpty(NodeAccessKeyFile) ||
+                !String.IsNullOrEmpty(StatsTokenFile))
+                throw new InvalidDataException("404token 自动绑定需要独立的 HTTPS 节点池配置。");
+        }
+        if (SharedWorker)
         {
             if (status.Host != "127.0.0.1" || status.Scheme != "http" || status.AbsolutePath != "/api/status")
-                throw new InvalidDataException("Alchemy 状态地址必须是本机状态 API。");
+                throw new InvalidDataException("共享节点的状态地址必须是本机状态 API。");
             if (simulation) RequireLoopbackEnrollment(Path.Combine(StateDir, "shared-node.json"));
             return;
         }
@@ -160,6 +174,7 @@ internal sealed class TakeoverRuntime : IDisposable
     internal RouteProfile[] Routes { get { return profile.Routes; } }
     internal bool Simulation { get { return profile.Mode == "simulation"; } }
     internal int ProviderViewerPort { get { return profile.ProviderViewerPort == 0 ? 8767 : profile.ProviderViewerPort; } }
+    internal RouteProfile ProviderRoute { get { return profile.Routes.Single(route => route.Kind == "pull"); } }
 
     internal string ReadCodexAccountStatus()
     {
@@ -211,7 +226,7 @@ internal sealed class TakeoverRuntime : IDisposable
         try
         {
             var data = await ReadRemoteAsync(route);
-            if (route.Kind == "pool")
+            if (route.SharedWorker)
             {
                 var node = Section(data, "node");
                 result.Availability = StringValue(node, "availability");
@@ -254,9 +269,9 @@ internal sealed class TakeoverRuntime : IDisposable
             if (workers == 1) return "已接管运行状态";
 
             ValidateLaunchInputs(route);
-            if (route.Kind == "pool" && IsPortListening(new Uri(route.StatusUrl).Port))
-                return "状态端口已占用，请核对 Alchemy 节点";
-            if (route.Kind == "pull")
+            if (route.SharedWorker && IsPortListening(new Uri(route.StatusUrl).Port))
+                return "本机状态端口已占用，请核对节点";
+            if (!route.SharedWorker)
             {
                 var status = await ReadRemoteAsync(route);
                 var service = Section(status, "service");
@@ -285,7 +300,9 @@ internal sealed class TakeoverRuntime : IDisposable
                     (status.Availability == "available" || status.Availability == "busy"))
                     return "已连接";
             }
-            return "进程已启动，等待状态同步";
+            return route.AutomaticProviderBinding && !File.Exists(Path.Combine(route.StateDir, "shared-node.json"))
+                ? "等待 Alchemy 绑定，404token 将自动登记"
+                : "进程已启动，等待状态同步";
         }
         catch (InvalidDataException e) { return e.Message; }
         catch (Exception) { return "启动检查失败，请核对本机绑定和网络"; }
@@ -316,6 +333,7 @@ internal sealed class TakeoverRuntime : IDisposable
 
     internal Process StartProviderViewer()
     {
+        if (ProviderRoute.AutomaticProviderBinding) return null;
         return LaunchOwned("viewer", name =>
         {
             var folder = AppDomain.CurrentDomain.BaseDirectory;
@@ -370,7 +388,13 @@ internal sealed class TakeoverRuntime : IDisposable
 
     private ProcessStartInfo BuildStartInfo(RouteProfile route, string stopEvent)
     {
-        string command = route.Kind == "pool" ? route.Command : "--url " + Quote(route.BridgeUrl) + " " + route.Command;
+        string command = route.SharedWorker ? route.Command : "--url " + Quote(route.BridgeUrl) + " " + route.Command;
+        if (route.AutomaticProviderBinding)
+        {
+            var parent = profile.Routes.Single(item => item.Kind == "pool");
+            command = "--automatic-provider-binding " + Quote(route.BridgeUrl) + " " + Quote(parent.StateDir) +
+                " " + command + " --url " + Quote(route.BridgeUrl);
+        }
         var info = BuildManagedStartInfo(route.Python, route.SourceDir, stopEvent, "-m " + route.Module + " " + command +
             " --state-dir " + Quote(route.StateDir) + " --config " + Quote(route.AgentConfig) +
             " --interval " + route.IntervalSeconds.ToString(CultureInfo.InvariantCulture));
@@ -380,7 +404,7 @@ internal sealed class TakeoverRuntime : IDisposable
         info.EnvironmentVariables.Remove("BRIDGE_NODE_ACCESS_KEY");
         if (Simulation) info.EnvironmentVariables.Remove("BRIDGE_HTTP_PROXY");
         else info.EnvironmentVariables["CODEX_HOME"] = profile.CodexHome;
-        if (route.Kind == "pool")
+        if (route.SharedWorker)
             info.Arguments += " --status-port " + new Uri(route.StatusUrl).Port;
         else
         {
@@ -414,12 +438,12 @@ internal sealed class TakeoverRuntime : IDisposable
     {
         using (var request = new HttpRequestMessage(HttpMethod.Get, route.StatusUrl))
         {
-            if (route.Kind == "pull") request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ReadToken(route.StatsTokenFile));
+            if (!route.SharedWorker) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ReadToken(route.StatsTokenFile));
             using (var response = await http.SendAsync(request))
             {
                 response.EnsureSuccessStatusCode();
                 var data = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(await response.Content.ReadAsStringAsync());
-                if (route.Kind == "pool")
+                if (route.SharedWorker)
                 {
                     var expected = RouteProfile.ReadJson(Path.Combine(route.StateDir, "shared-node.json"));
                     var node = Section(data, "node");
@@ -427,7 +451,7 @@ internal sealed class TakeoverRuntime : IDisposable
                     {
                         var identity = StringValue(expected, key);
                         if (String.IsNullOrEmpty(identity) || identity != StringValue(node, key))
-                            throw new InvalidDataException("Alchemy 状态与已绑定节点不匹配。");
+                            throw new InvalidDataException("本机状态与已绑定节点不匹配。");
                     }
                 }
                 else if (StringValue(data, "binding_id") != route.BindingId ||

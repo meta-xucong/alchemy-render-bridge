@@ -3,10 +3,13 @@ import asyncio
 import base64
 import hmac
 import logging
+import os
+from pathlib import Path
 import re
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
+from contextlib import asynccontextmanager
 from uuid import uuid4
 
 from fastapi import Request
@@ -15,11 +18,62 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .api import _json_request, create_app
 from .domain import DomainError
-from .provider_pool import PROFILE, PROVIDER_BINDING, PROVIDER_SCOPE, SponsoredNode
+from .provider_pool import PROFILE, PROVIDER_BINDING, PROVIDER_SCOPE, ProviderPoolStore, SponsoredNode
 
 
 MODEL = "gpt-image-2"
 LOG = logging.getLogger(__name__)
+
+
+def configured_app():
+    """Run with uvicorn's factory mode behind a dedicated HTTPS origin."""
+    from .account_binding import AlchemyBridgeSponsorClient, AlchemyNodeAccountStatusClient
+
+    settings = {}
+    for name in ("STATE_DIR", "API_TOKEN", "CONTROL_TOKEN", "REWARD_READ_TOKEN"):
+        value = os.environ.get("RENDERBRIDGE_PROVIDER_" + name)
+        if not value:
+            raise ValueError("Missing provider service setting: " + name)
+        settings[name] = value
+    signing_secret = os.environ.get("RENDERBRIDGE_PROVIDER_ALCHEMY_STATUS_SECRET")
+    automatic = os.environ.get("RENDERBRIDGE_PROVIDER_AUTO_BINDING") == "1"
+    if not signing_secret and not automatic:
+        raise ValueError("Manual binding requires the Alchemy status signing secret")
+    if signing_secret and signing_secret in (settings["API_TOKEN"], settings["CONTROL_TOKEN"], settings["REWARD_READ_TOKEN"]):
+        raise ValueError("Provider service credentials must be distinct")
+    root = Path(settings["STATE_DIR"])
+    if not root.is_absolute():
+        raise ValueError("Provider STATE_DIR must be an absolute path")
+    confirmation_seconds = float(os.environ.get("RENDERBRIDGE_PROVIDER_CONFIRMATION_SECONDS", "1.5"))
+    store = ProviderPoolStore(root / "pool.sqlite3", root / "objects", confirmation_seconds=confirmation_seconds)
+    sponsor = AlchemyBridgeSponsorClient()
+    status = AlchemyNodeAccountStatusClient(signing_secret=signing_secret) if signing_secret else None
+    async def unavailable(_):
+        return {"available": False, "bound": False, "account_user_id": None}
+
+    app = create_provider_pool_app(
+        store, provider_token=settings["API_TOKEN"], control_token=settings["CONTROL_TOKEN"],
+        reward_read_token=settings["REWARD_READ_TOKEN"], resolve_sponsor=sponsor.resolve,
+        resolve_claim_owner=None, account_binding_loader=status.status_for if status else unavailable,
+        link_alchemy_account=True, allow_automatic_binding=automatic, automatic_only=not status,
+        completion_timeout=float(os.environ.get("RENDERBRIDGE_PROVIDER_COMPLETION_TIMEOUT", "180")))
+    lifespan = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def service_lifespan(application):
+        try:
+            async with lifespan(application):
+                yield
+        finally:
+            try:
+                await sponsor.close()
+                if status:
+                    await status.close()
+            finally:
+                store.close()
+
+    app.router.lifespan_context = service_lifespan
+    return app
 
 
 class Pairing(BaseModel):
@@ -34,6 +88,11 @@ class Pairing(BaseModel):
 class Claim(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     challenge: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
+
+
+class AutomaticPairing(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    consent: bool
 
 
 class ImageRequest(BaseModel):
@@ -63,14 +122,23 @@ class DeliveryResponse(JSONResponse):
 
 def create_provider_pool_app(store, *, provider_token, control_token, reward_read_token,
                              resolve_sponsor, resolve_claim_owner, account_binding_loader,
-                             completion_timeout=180, poll_interval=0.05, link_alchemy_account=False):
+                             completion_timeout=180, poll_interval=0.05, link_alchemy_account=False,
+                             allow_automatic_binding=False, automatic_only=False):
     """Attach isolated provider routes; identity and claim verification are server adapters."""
     secrets = (provider_token, control_token, reward_read_token)
     if any(type(secret) is not str or not secret.isascii() or len(secret) < 16 for secret in secrets) or len(set(secrets)) != 3:
         raise ValueError("Provider, control, and reward-read credentials must be distinct")
     if not 0 < completion_timeout <= 600 or not 0 < poll_interval <= 1:
         raise ValueError("Invalid provider time budgets")
+    if allow_automatic_binding and not link_alchemy_account:
+        raise ValueError("Automatic enrollment requires Alchemy account verification")
+    if automatic_only and not allow_automatic_binding:
+        raise ValueError("Automatic-only mode requires automatic enrollment")
     async def account_status(identity):
+        if automatic_only:
+            verified = await asyncio.to_thread(store.automatic_account_status, identity)
+            if verified is not None:
+                return verified
         linked = await asyncio.to_thread(store.linked_account, identity) if link_alchemy_account else None
         if linked is None:
             return await account_binding_loader(identity)
@@ -109,6 +177,45 @@ def create_provider_pool_app(store, *, provider_token, control_token, reward_rea
             return None
         return await asyncio.to_thread(store.shared_node_from_token, authorization[0][7:])
 
+    if allow_automatic_binding:
+        @app.post("/bridge/node/v2/provider-offers/next")
+        async def ready_offer(request: Request):
+            identity = await child(request)
+            if identity is None:
+                return response("provider_node_credential_required", 401)
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 1.5
+            while not await request.is_disconnected():
+                offer = await asyncio.to_thread(store.next_ready_assignment, identity)
+                if offer["assignment"] is not None or loop.time() >= deadline:
+                    return JSONResponse(offer, headers={"Cache-Control": "no-store"})
+                await asyncio.sleep(0.15)
+            return response("provider_poll_closed", 409)
+
+        @app.post("/bridge/provider-pool/v1/binding/auto-enroll")
+        async def auto_enroll(request: Request):
+            data = await _json_request(request, AutomaticPairing, 1024)
+            authorization = request.headers.getlist("authorization")
+            if (len(authorization) != 1 or
+                    not re.fullmatch(r"Bearer brg_node_[A-Za-z0-9_-]{43}", authorization[0])):
+                return response("provider_node_credential_required", 401)
+            owner = await sponsor(request)
+            if owner is None or not data["consent"]:
+                return response("alchemy_binding_and_consent_required", 403)
+            token = authorization[0][7:]
+            if token == request.headers["X-Alchemy-Node-Token"]:
+                return response("provider_node_credential_required", 401)
+            # The production automatic-only adapter verifies the node and live
+            # account through the official Alchemy Bridge on every renewal.
+            if not automatic_only:
+                status = await account_binding_loader(owner.identity)
+                if not isinstance(status, dict) or status.get("available") is not True:
+                    return response("alchemy_binding_unavailable", 503, retryable=True)
+                if status.get("bound") is not True or status.get("account_user_id") != owner.owner:
+                    return response("alchemy_binding_mismatch", 403)
+            result = await asyncio.to_thread(store.auto_pair, owner, token)
+            return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
     if link_alchemy_account:
         @app.get("/bridge/provider-pool/v1/binding/sponsor")
         async def linked_sponsor(request: Request):
@@ -136,6 +243,8 @@ def create_provider_pool_app(store, *, provider_token, control_token, reward_rea
 
     @app.post("/bridge/provider-pool/v1/invites")
     async def issue(request: Request):
+        if automatic_only:
+            return response("manual_binding_unavailable", 404)
         if not authenticated(request, control_token):
             return response("operator_required", 401)
         owner = await sponsor(request)
@@ -145,6 +254,8 @@ def create_provider_pool_app(store, *, provider_token, control_token, reward_rea
 
     @app.post("/bridge/provider-pool/v1/enroll")
     async def enroll(request: Request):
+        if automatic_only:
+            return response("manual_binding_unavailable", 404)
         owner = await sponsor(request)
         if owner is None:
             return response("alchemy_binding_and_consent_required", 403)
@@ -238,12 +349,16 @@ def create_provider_pool_app(store, *, provider_token, control_token, reward_rea
                 accepted, state, expiry = await asyncio.to_thread(store.admission, task_id)
                 if accepted:
                     break
-                if store.clock() >= expiry or asyncio.get_running_loop().time() >= deadline or state == "canceled":
+                response_expired = asyncio.get_running_loop().time() >= deadline
+                if store.clock() >= expiry or response_expired or state == "canceled":
                     try:
-                        proof = await asyncio.to_thread(store.withdraw_reservation, task)
+                        proof = await asyncio.to_thread(store.withdraw_reservation, task,
+                                                        expired_only=not response_expired)
                         if proof["status"] == "withdrawn_before_start":
                             return before_admission()
                     except DomainError as exc:
+                        if exc.code == "provider_reservation_active":
+                            continue
                         if exc.code != "withdrawal_not_safe":
                             raise
                     accepted, _, _ = await asyncio.to_thread(store.admission, task_id)

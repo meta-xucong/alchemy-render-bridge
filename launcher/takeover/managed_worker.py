@@ -18,6 +18,14 @@ def main():
     if flag != '--viewer' and (flag != '-m' or module_name not in routes):
         raise ValueError('Invalid managed Worker entry point')
 
+    # The embeddable distribution ignores PYTHONPATH and the script directory.
+    # The manager supplies one absolute Worker source directory for this process.
+    if sys.flags.isolated:
+        source = Path(os.environ.get('PYTHONPATH', ''))
+        if not source.is_absolute() or not (source / 'render_bridge' / '__init__.py').is_file():
+            raise ValueError('Invalid managed Worker source directory')
+        sys.path[:0] = [str(Path(__file__).resolve().parent), str(source)]
+
     win = ctypes.WinDLL('kernel32', use_last_error=True)
     win.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
     win.OpenProcess.restype = wintypes.HANDLE
@@ -85,6 +93,46 @@ def main():
         module = importlib.import_module(module_name)
         client = getattr(module, routes[module_name])
         next_task = client.next_task
+        provider_binding = None
+        binding_ready = False
+        binding_checked_at = float("-inf")
+
+        def provider_binding_current():
+            nonlocal binding_ready, binding_checked_at
+            if provider_binding is None:
+                return True
+            if time.monotonic() - binding_checked_at >= (20 if binding_ready else 5):
+                from render_bridge.provider_binding_desktop import BindingUnavailable
+                import httpx
+                try:
+                    provider_binding.automatic_enroll()
+                    binding_ready = True
+                except (BindingUnavailable, httpx.HTTPError, OSError, ValueError, KeyError, TypeError):
+                    binding_ready = False
+                binding_checked_at = time.monotonic()
+            return binding_ready
+
+        if worker_args[:1] == ['--automatic-provider-binding']:
+            from render_bridge.provider_binding_desktop import DesktopProviderBinding
+            if module_name != 'render_bridge.agent.pool_node' or len(worker_args) < 4:
+                raise ValueError('Invalid automatic provider worker arguments')
+            _, endpoint, alchemy_state, *worker_args = worker_args
+            state_dir = worker_args[worker_args.index('--state-dir') + 1]
+            provider_binding = DesktopProviderBinding(endpoint, alchemy_state, state_dir)
+            while not closing() and not provider_binding_current():
+                if stop_wait(1000):
+                    return 0
+            if closing():
+                return 0
+
+            from render_bridge.agent import local_status
+            # Only this worker process serves the automatically bound status page.
+            local_status._PAGE = (local_status._PAGE
+                .replace('本机 RenderBridge 节点', '本机 404token 节点')
+                .replace('<section class="card"><h2>&#x5956;', '<section class="card" hidden><h2>&#x5956;')
+                .replace('Alchemy账号绑定状态暂不可用，节点运行不受影响。', '正在核验 Alchemy 绑定。')
+                .replace('当前节点未绑定 Alchemy 账号。', '等待 Alchemy 账号绑定。'))
+
         access_key = os.environ.pop('BRIDGE_NODE_ACCESS_KEY', None)
         if flag == '-m' and module_name == 'render_bridge.agent.hatchet_sidecar' and access_key:
             initialize = client.__init__
@@ -107,9 +155,11 @@ def main():
             gate = getattr(self, 'managed_account_gate', None)
             if gate is not None and not gate.can_poll():
                 return None
+            if not provider_binding_current():
+                return None
             if closing():
                 raise KeyboardInterrupt
-            offer = next_task(self)
+            offer = self.next_provider_task() if provider_binding is not None else next_task(self)
             if closing():
                 raise KeyboardInterrupt
             return offer
@@ -127,7 +177,7 @@ def main():
                 from render_bridge.agent.health import ProfileHealthReporter
                 if self.health_reporter is None:
                     self.health_reporter = ProfileHealthReporter(self.journal, self.registry)
-                kind = 'pool' if module_name == 'render_bridge.agent.pool_node' else 'pull'
+                kind = 'pool' if module_name == 'render_bridge.agent.pool_node' and provider_binding is None else 'pull'
                 path = Path(__file__).with_name('codex-account-' + kind + '.json')
                 self.client.managed_account_gate = ManagedAccountGate(self.health_reporter, path, int(owner))
 

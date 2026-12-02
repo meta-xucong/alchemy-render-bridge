@@ -4,6 +4,7 @@ import base64
 from contextlib import AsyncExitStack
 from datetime import datetime, timedelta, timezone
 import importlib.util
+import json
 import os
 import sys
 import time
@@ -16,7 +17,10 @@ import pytest
 from render_bridge.account_binding import AlchemyNodeAccountStatusClient
 from render_bridge.domain import BridgeStore, DomainError
 from render_bridge.fake import fixture_png
-from render_bridge.provider_pool import PROFILE, PROVIDER_BINDING, PROVIDER_SCOPE, ProviderPoolStore, SponsoredNode
+from render_bridge.agent.pool_node import _load_enrollment
+from render_bridge.agent.pool_client import PoolNodeHTTPClient
+from render_bridge.provider_binding_desktop import BindingUnavailable, DesktopProviderBinding
+from render_bridge.provider_pool import AUTO_BINDING_TTL, PROFILE, PROVIDER_BINDING, PROVIDER_SCOPE, ProviderPoolStore, SponsoredNode
 from render_bridge.provider_pool_api import create_provider_pool_app
 from render_bridge.shared_pool import SharedNodeIdentity
 
@@ -73,9 +77,12 @@ def local_client(app, base_url="http://127.0.0.1"):
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base_url)
 
 
-async def wait_for_offer(bridge, node, result):
+async def wait_for_offer(bridge, node, result, *, ready_poll=False):
     for _ in range(100):
-        reply = await bridge.get(NODE + "/tasks/next", headers=auth(node))
+        if ready_poll:
+            reply = await bridge.post(NODE + "/provider-offers/next", headers=auth(node))
+        else:
+            reply = await bridge.get(NODE + "/tasks/next", headers=auth(node))
         reply.raise_for_status()
         if reply.json()["assignment"]:
             return reply.json()["assignment"]
@@ -120,6 +127,137 @@ async def deliver(bridge, node, offer, execution, content):
     reply = await bridge.post(upload + "/commit", headers=auth(node), json={"claim_id": claim})
     reply.raise_for_status()
     return reply.json()["receipt_id"]
+
+
+@pytest.mark.parametrize("automatic_only", [False, True])
+def test_automatic_pairing_uses_existing_alchemy_binding_and_one_provider(tmp_path, automatic_only):
+    async def scenario(pool):
+        clock_offset = 0
+        pool.clock = lambda: time.time() + clock_offset
+        parents = {
+            "brg_node_" + "a" * 43: SharedNodeIdentity("alchemy", "parent-a", "executor-a"),
+            "brg_node_" + "b" * 43: SharedNodeIdentity("alchemy", "parent-b", "executor-b"),
+        }
+        owners = {identity: 2100 + i for i, identity in enumerate(parents.values())}
+        authorized = set()
+
+        async def sponsor(token):
+            identity = parents.get(token)
+            return SponsoredNode(identity, owners[identity]) if identity in authorized else None
+
+        async def status(identity):
+            bound = identity in authorized
+            return {"available": True, "bound": bound, "account_user_id": owners.get(identity) if bound else None}
+
+        options = dict(provider_token=PROVIDER, control_token=CONTROL, reward_read_token=REWARD_READ,
+                       resolve_sponsor=sponsor, resolve_claim_owner=None, account_binding_loader=status,
+                       link_alchemy_account=True, completion_timeout=5, poll_interval=0.02)
+        path = PAIR + "/binding/auto-enroll"
+        async with local_client(create_provider_pool_app(pool, **options)) as disabled:
+            assert (await disabled.post(path, json={"consent": True})).status_code == 404
+        app = create_provider_pool_app(pool, allow_automatic_binding=True, automatic_only=automatic_only, **options)
+        async with local_client(app) as bridge:
+            loop = asyncio.get_running_loop()
+            dropped = True
+
+            def transport(request):
+                nonlocal dropped
+                assert request.url.path.startswith("/renderbridge-pool/")
+                headers = [(key, value) for key, value in request.headers.multi_items() if key != "host"]
+                future = asyncio.run_coroutine_threadsafe(
+                    bridge.request(request.method, request.url.path.removeprefix("/renderbridge-pool"),
+                                   headers=headers, content=request.read()), loop)
+                response = future.result(5)
+                if response.status_code == 200 and dropped:
+                    dropped = False
+                    raise httpx.ReadTimeout("fixture lost the first enrollment response")
+                return httpx.Response(response.status_code, headers=response.headers, content=response.content)
+
+            async def enroll_device(parent_token, identity, state):
+                parent_dir = tmp_path / identity.node_id
+                parent_dir.mkdir()
+                (parent_dir / "shared-node.json").write_text(json.dumps({
+                    "url": "https://bridge.aiself.vip", "pool_id": identity.pool_id, "node_id": identity.node_id,
+                    "executor_instance": identity.executor_instance, "profiles": [PROFILE], "node_token": parent_token,
+                }), encoding="utf-8")
+
+                def desktop():
+                    return DesktopProviderBinding("https://provider.test/renderbridge-pool", parent_dir, state,
+                                                  transport=httpx.MockTransport(transport))
+
+                with pytest.raises(BindingUnavailable):
+                    await asyncio.to_thread(desktop().automatic_enroll)
+                assert not (state / "shared-node.json").exists()
+                authorized.add(identity)
+                headers = {**auth("brg_node_" + "c" * 43), "X-Alchemy-Node-Token": parent_token}
+                assert (await bridge.post(path, headers=headers, json={"consent": False})).status_code == 403
+                try:
+                    await asyncio.to_thread(desktop().automatic_enroll)
+                except httpx.ReadTimeout:
+                    # The server persisted before the response was lost.
+                    assert not (state / "shared-node.json").exists()
+                await asyncio.to_thread(desktop().automatic_enroll)
+                enrolled = _load_enrollment(state)
+                assert enrolled["node_token"] != parent_token
+                assert (await bridge.post(path, headers=headers, json={"consent": True})).status_code == 403
+                return enrolled
+
+            nodes = [await enroll_device(token, identity, tmp_path / ("worker-" + str(i)))
+                     for i, (token, identity) in enumerate(parents.items())]
+            assert nodes[0]["pool_id"] == nodes[1]["pool_id"] == pool.provider_pool_id
+            assert nodes[0]["node_id"] != nodes[1]["node_id"]
+            with pool._read_transaction() as con:
+                assert con.execute("SELECT count(*) FROM shared_nodes").fetchone()[0] == 2
+                assert con.execute("SELECT count(*) FROM shared_invites").fetchone()[0] == 0
+
+            gateway = FixtureGateway(bridge)
+            for i, node in enumerate(nodes):
+                token = node["node_token"]
+                await heartbeat(bridge, token, 1)
+                request = asyncio.create_task(gateway.request("auto-node-" + str(i)))
+                offer = await wait_for_offer(bridge, token, request, ready_poll=automatic_only)
+                if automatic_only:
+                    task = pool.get_task(PROVIDER_SCOPE, offer["task_id"])
+                    _, _, expiry = pool.admission(offer["task_id"])
+                    clock_offset += 4  # Beyond the unassigned reservation.
+                    replay = await bridge.post(NODE + "/provider-offers/next", headers=auth(token))
+                    assert replay.json()["assignment"] == offer
+                    assert pool.admission(offer["task_id"])[2] == expiry
+                    with pytest.raises(DomainError) as guarded:
+                        pool.withdraw_reservation(task, expired_only=True)
+                    assert guarded.value.code == "provider_reservation_active"
+                execution = await start(bridge, token, offer)
+                await deliver(bridge, token, offer, execution, fixture_png(32, 32))
+                result, reply = await request
+                assert result == "renderbridge" and reply.status_code == 200
+                await heartbeat(bridge, token, 2, state="attention")
+
+            authorized.clear()
+            pool.clock = lambda: time.time() + AUTO_BINDING_TTL + 1
+            token = nodes[0]["node_token"]
+            await heartbeat(bridge, token, 3)
+            assert (await bridge.get(NODE + "/tasks/next", headers=auth(token))).json() == {"assignment": None}
+            result, reply = await gateway.request("expired-auto-binding")
+            assert result == "backup" and reply.status_code == 503
+
+    pool = ProviderPoolStore(tmp_path / "pool.sqlite3", tmp_path / "objects", confirmation_seconds=1.5)
+    try:
+        asyncio.run(scenario(pool))
+    finally:
+        pool.close()
+
+
+def test_shared_pool_worker_keeps_the_https_route_prefix():
+    def transport(request):
+        assert request.url.path == "/renderbridge-pool/bridge/node/v2/status"
+        return httpx.Response(200, json={"node": {"state": "active"}})
+
+    client = PoolNodeHTTPClient("https://provider.test/renderbridge-pool", "isolated-node-token",
+                                transport=httpx.MockTransport(transport))
+    try:
+        assert client.status()["node"]["state"] == "active"
+    finally:
+        client.close()
 
 
 def test_isolated_404token_two_nodes_two_aiself_accounts(tmp_path, alchemy_routes):

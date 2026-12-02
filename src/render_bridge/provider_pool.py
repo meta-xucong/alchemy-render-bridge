@@ -1,5 +1,7 @@
 """Dedicated image provider admission and reward accounting on a private Bridge store."""
 from dataclasses import dataclass
+from hashlib import sha256
+import json
 from pathlib import Path
 import sqlite3
 
@@ -10,6 +12,8 @@ from .shared_pool import SharedNodeIdentity
 PROVIDER_SCOPE = SourceScope("404token", "dedicated-images")
 PROVIDER_BINDING = "404token-dedicated"
 PROFILE = "codex-image"
+AUTO_BINDING_TTL = 60
+PREPARATION_SECONDS = 30
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS provider_pool_sponsors (
     reference TEXT PRIMARY KEY, owner INTEGER NOT NULL, pool TEXT NOT NULL,
@@ -19,11 +23,16 @@ CREATE TABLE IF NOT EXISTS provider_pool_bindings (
     PRIMARY KEY(node, executor));
 CREATE TABLE IF NOT EXISTS provider_pool_linked_accounts (
     node TEXT NOT NULL, executor TEXT NOT NULL, PRIMARY KEY(node,executor));
+CREATE TABLE IF NOT EXISTS provider_pool_auto_bindings (
+    node TEXT NOT NULL, executor TEXT NOT NULL, verified REAL NOT NULL,
+    PRIMARY KEY(node,executor));
 CREATE TABLE IF NOT EXISTS provider_pool_polls (
     node TEXT NOT NULL, executor TEXT NOT NULL, seen REAL NOT NULL,
     PRIMARY KEY(node, executor));
 CREATE TABLE IF NOT EXISTS provider_pool_admissions (
     task_id TEXT PRIMARY KEY REFERENCES tasks(id), expires REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS provider_pool_handoffs (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id), assignment_id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS provider_pool_qualified_receipts (
     receipt_id TEXT PRIMARY KEY REFERENCES receipts(id), proof_id TEXT NOT NULL UNIQUE,
     node TEXT NOT NULL, executor TEXT NOT NULL, images INTEGER NOT NULL);
@@ -36,6 +45,11 @@ class SponsoredNode:
 
     identity: SharedNodeIdentity
     owner: int
+
+
+def automatic_node_id(identity):
+    parts = (identity.pool_id, identity.node_id, identity.executor_instance)
+    return "rb-auto-" + sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()[:28]
 
 
 class ProviderPoolStore(BridgeStore):
@@ -92,6 +106,47 @@ class ProviderPoolStore(BridgeStore):
     def enroll_shared_node(self, *args, **kwargs):
         _fail("provider_pairing_required", 403)
 
+    def auto_pair(self, sponsor, token):
+        """Register or renew in one transaction using a client-held device credential."""
+        parent = sponsor.identity
+        node, executor = automatic_node_id(parent), parent.executor_instance
+        identity = SharedNodeIdentity(self.provider_pool_id, node, executor)
+        token_hash = self._shared_hash(token)
+        with self._transaction() as con:
+            now = self.clock()
+            pool = con.execute("SELECT active FROM shared_pools WHERE pool_id=?", (identity.pool_id,)).fetchone()
+            if pool is None or not pool["active"]:
+                _fail("provider_pool_unavailable", 503)
+            existing = con.execute(
+                "SELECT 1 FROM shared_nodes WHERE pool_id=? AND node_id=? AND executor=?",
+                (identity.pool_id, node, executor)).fetchone()
+            if existing:
+                self._require_sponsor(con, identity, sponsor)
+                credential = con.execute(
+                    """SELECT token_hash FROM shared_node_credentials
+                       WHERE pool_id=? AND node_id=? AND executor=? AND revoked IS NULL AND token_hash=?""",
+                    (identity.pool_id, node, executor, token_hash)).fetchone()
+                if credential is None:
+                    _fail("provider_device_mismatch", 403)
+            else:
+                if con.execute(
+                    """SELECT 1 FROM shared_node_metadata m
+                       JOIN provider_pool_sponsors s ON s.reference=m.provider_ref
+                       JOIN shared_nodes n ON (n.pool_id,n.node_id,n.executor)=(m.pool_id,m.node_id,m.executor)
+                       WHERE m.pool_id=? AND s.pool=? AND s.node=? AND s.executor=? AND n.state!='revoked'""",
+                    (identity.pool_id, parent.pool_id, parent.node_id, parent.executor_instance)).fetchone():
+                    _fail("provider_node_already_registered", 409)
+                if con.execute("SELECT 1 FROM shared_node_credentials WHERE token_hash=?", (token_hash,)).fetchone():
+                    _fail("node_credential_conflict", 409)
+                reference = _id("sponsor")
+                con.execute("INSERT INTO provider_pool_sponsors VALUES(?,?,?,?,?)",
+                            (reference, sponsor.owner, parent.pool_id, parent.node_id, parent.executor_instance))
+                self._register_shared_node(con, identity.pool_id, node, executor, [PROFILE], token_hash, now, reference)
+                con.execute("INSERT INTO provider_pool_bindings VALUES(?,?,?)", (node, executor, sponsor.owner))
+                con.execute("INSERT INTO provider_pool_linked_accounts VALUES(?,?)", (node, executor))
+            con.execute("INSERT OR REPLACE INTO provider_pool_auto_bindings VALUES(?,?,?)", (node, executor, now))
+        return {"pool_id": identity.pool_id, "node_id": node, "executor_instance": executor, "enabled": True}
+
     def pair(self, code, node_id, executor, sponsor, *, node_token=None):
         if not isinstance(sponsor, SponsoredNode):
             _fail("alchemy_binding_required", 403)
@@ -135,6 +190,20 @@ class ProviderPoolStore(BridgeStore):
                 WHERE l.node=? AND l.executor=? AND n.state='active'""",
                               (identity.pool_id, identity.node_id, identity.executor_instance)).fetchone()
         return SponsoredNode(SharedNodeIdentity(row["pool"], row["node"], row["executor"]), row["owner"]) if row else None
+
+    def automatic_account_status(self, identity):
+        if identity.pool_id != self.provider_pool_id:
+            return None
+        with self._read_transaction() as con:
+            row = con.execute("""SELECT a.verified,b.owner FROM provider_pool_auto_bindings a
+                JOIN provider_pool_bindings b USING(node,executor)
+                JOIN shared_nodes n ON n.pool_id=? AND n.node_id=a.node AND n.executor=a.executor
+                WHERE a.node=? AND a.executor=? AND n.state='active'""",
+                (identity.pool_id, identity.node_id, identity.executor_instance)).fetchone()
+        if row is None:
+            return None
+        fresh = 0 <= self.clock() - row["verified"] < AUTO_BINDING_TTL
+        return {"available": fresh, "bound": fresh, "account_user_id": row["owner"] if fresh else None}
 
     def _require_sponsor(self, con, identity, sponsor):
         if identity.pool_id != self.provider_pool_id or not isinstance(sponsor, SponsoredNode):
@@ -180,13 +249,59 @@ class ProviderPoolStore(BridgeStore):
             _fail("provider_pool_mismatch", 403)
         self.reap_unconfirmed()
         with self._transaction() as con:
+            if not self._automatic_binding_current(con, identity.node_id, identity.executor_instance, self.clock()):
+                return {"assignment": None}
             con.execute("INSERT OR REPLACE INTO provider_pool_polls VALUES(?,?,?)",
                         (identity.node_id, identity.executor_instance, self.clock()))
         return super().next_shared_assignment(identity)
 
+    def next_ready_assignment(self, identity):
+        """An opted-in worker's ready poll reserves bounded local preparation."""
+        if identity.pool_id != self.provider_pool_id:
+            _fail("provider_pool_mismatch", 403)
+        with self._read_transaction() as con:
+            verified = con.execute("SELECT verified FROM provider_pool_auto_bindings WHERE node=? AND executor=?",
+                                   (identity.node_id, identity.executor_instance)).fetchone()
+            if verified is None:
+                _fail("automatic_binding_required", 403)
+            if not 0 <= self.clock() - verified["verified"] < AUTO_BINDING_TTL:
+                return {"assignment": None}
+        offer = self.next_shared_assignment(identity)
+        assignment = offer["assignment"]
+        if assignment is None:
+            return offer
+        with self._transaction() as con:
+            try:
+                row, task, scope = self._assigned_task(con, identity, assignment["assignment_id"], allow_finished=False)
+            except DomainError as exc:
+                if exc.code == "assignment_expired":
+                    return {"assignment": None}
+                raise
+            now = self.clock()
+            expiry = self._reservation_expiry(con, task["id"])
+            if (scope != PROVIDER_SCOPE or row["state"] != "assigned" or task["cancel_requested"]
+                    or not self._automatic_binding_current(con, identity.node_id, identity.executor_instance, now)
+                    or expiry is None or expiry <= now):
+                return {"assignment": None}
+            previous = con.execute("SELECT assignment_id FROM provider_pool_handoffs WHERE task_id=?",
+                                   (task["id"],)).fetchone()
+            if previous is not None:
+                return offer if previous["assignment_id"] == assignment["assignment_id"] else {"assignment": None}
+            con.execute("INSERT INTO provider_pool_handoffs VALUES(?,?)", (task["id"], assignment["assignment_id"]))
+            con.execute("UPDATE provider_pool_admissions SET expires=? WHERE task_id=?",
+                        (min(now + PREPARATION_SECONDS, task["deadline"]), task["id"]))
+        return offer
+
+    @staticmethod
+    def _automatic_binding_current(con, node, executor, now):
+        row = con.execute("SELECT verified FROM provider_pool_auto_bindings WHERE node=? AND executor=?",
+                          (node, executor)).fetchone()
+        return row is None or 0 <= now - row["verified"] < AUTO_BINDING_TTL
+
     def _shared_free_nodes_for_pools(self, con, pool_ids, profile_id, now):
         slots = super()._shared_free_nodes_for_pools(con, pool_ids, profile_id, now)
-        return [slot for slot in slots if slot[0] == self.provider_pool_id and con.execute("""
+        return [slot for slot in slots if slot[0] == self.provider_pool_id
+                and self._automatic_binding_current(con, slot[1], slot[2], now) and con.execute("""
             SELECT 1 FROM provider_pool_polls p JOIN provider_pool_bindings b USING(node,executor)
             JOIN profile_health h ON h.source='_shared_pool' AND h.workspace=? AND
                 h.node=p.node AND h.executor=p.executor AND h.profile=?
@@ -213,11 +328,22 @@ class ProviderPoolStore(BridgeStore):
         con.execute("INSERT INTO provider_pool_admissions VALUES(?,?)",
                     (task_id, self.clock() + self.confirmation_seconds))
 
-    def _before_shared_start(self, con, scope, task_id):
+    @staticmethod
+    def _reservation_expiry(con, task_id):
         row = con.execute("SELECT expires FROM provider_pool_admissions WHERE task_id=?",
                           (task_id,)).fetchone()
-        if scope != PROVIDER_SCOPE or row is None or self.clock() >= row["expires"]:
+        return row["expires"] if row else None
+
+    def _before_shared_start(self, con, scope, task_id):
+        expiry = self._reservation_expiry(con, task_id)
+        if scope != PROVIDER_SCOPE or expiry is None or self.clock() >= expiry:
             _fail("provider_admission_expired", 409)
+        assignment = con.execute(
+            "SELECT node_id,executor FROM shared_assignments WHERE task_id=? AND state IN ('assigned','claimed')",
+            (task_id,)).fetchone()
+        if assignment and not self._automatic_binding_current(con, assignment["node_id"], assignment["executor"],
+                                                              self.clock()):
+            _fail("provider_binding_expired", 403)
 
     def admission(self, task_id):
         with self._read_transaction() as con:
@@ -228,13 +354,19 @@ class ProviderPoolStore(BridgeStore):
                 _fail("provider_admission_missing", 404)
             return bool(row["start_grant_id"]), row["state"], row["expires"]
 
-    def withdraw_reservation(self, task):
+    def withdraw_reservation(self, task, *, expired_only=False):
         task_id = task["remote_task_id"]
+
+        def require_expired(con, row):
+            expiry = self._reservation_expiry(con, row["id"])
+            if expiry is not None and self.clock() < expiry:
+                _fail("provider_reservation_active", 409)
+
         return self.withdraw_before_start(PROVIDER_SCOPE, task_id, {
             "schema_version": "1", "withdrawal_key": "admission-" + task_id,
             "origin_key": task["origin_key"], "attempt_id": task["attempt_id"],
             "task_digest": task["task_digest"],
-        })
+        }, guard=require_expired if expired_only else None)
 
     def reap_unconfirmed(self):
         with self._read_transaction() as con:
@@ -245,9 +377,9 @@ class ProviderPoolStore(BridgeStore):
             expired = [self._task_view(con, row) for row in rows]
         for task in expired:
             try:
-                self.withdraw_reservation(task)
+                self.withdraw_reservation(task, expired_only=True)
             except DomainError as exc:
-                if exc.code != "withdrawal_not_safe":
+                if exc.code not in {"withdrawal_not_safe", "provider_reservation_active"}:
                     raise
 
     def confirm_reward_eligibility(self, receipt_id, proof_id):
