@@ -22,8 +22,12 @@ import threading
 import time
 from collections.abc import Sequence
 
-from render_bridge.image_options import codex_imagegen_arguments, requested_output_mime, validate_image_request, uses_codex_adapter
+from render_bridge.image_options import (
+    codex_imagegen_arguments, codex_imagegen_fields, requested_output_mime,
+    validate_image_request, uses_codex_adapter,
+)
 from .base import AttemptFiles, ExecutionRequest, ExecutionResult, MAX_ARTIFACT_BYTES, inspect_image
+from .codex_argument_rejection import REASON as IMAGE_ARGUMENT_REJECTION, read_argument_rejection
 from .codex_timing import SessionTiming
 
 SUPPORTED_CLI_VERSIONS = frozenset({'codex-cli 0.157.1', 'codex-cli 0.163.0'})
@@ -541,6 +545,16 @@ class CodexExecutor:
             files, thread_id, turn_id, events, turn, cli_version)
         if image_failure is not None:
             return image_failure
+        if (turn.get('status') == 'completed' and not _image_activity_markers(events)
+                and not self._has_codex_thread_output(thread_id)
+                and not self._has_unexpected_attempt_output(files)):
+            digest = read_argument_rejection(
+                self._codex_home(), files.path, thread_id, turn_id, _image_activity_markers)
+            if digest is not None:
+                return ExecutionResult('terminal_failure', IMAGE_ARGUMENT_REJECTION, details={
+                    'terminal_failure': {'schema_version': '1', 'thread_id': thread_id,
+                        'turn_id': turn_id, 'reason_code': IMAGE_ARGUMENT_REJECTION,
+                        'completion_sha256': digest}})
         error = turn.get('error')
         items = turn.get('items')
         if (turn.get('status') != 'failed' or not isinstance(error, dict)
@@ -892,10 +906,14 @@ class CodexExecutor:
             return ExecutionResult('needs_attention', 'codex_version_not_validated', details=probe)
         adapted = uses_codex_adapter(request.parameters, 'codex-image')
         native_options = codex_imagegen_arguments(request.parameters, probe['cli_version'])
+        native_fields = codex_imagegen_fields(probe['cli_version'])
+        allowed_fields = ', '.join(native_fields[:-1]) + ', and ' + native_fields[-1]
         instructions = ('Generate exactly one image. Call the image generation tool at most once. '
-            'When invoking tools.image_gen__imagegen in functions.exec, the native return value '
-            'is {image_url, output_hint}, not an MCP content array. Forward that result with '
-            'generatedImage(result). Do not read result.content or iterate content blocks. '
+            f'The only image tool arguments are {allowed_fields}. '
+            'Express the aspect ratio and orientation in the prompt text, for example a 2:3 portrait canvas. '
+            'In functions.exec, use: const result = await tools.image_gen__imagegen({prompt: "your image description"}); '
+            'generatedImage(result); Add supported optional arguments as needed. '
+            'The native return value is {image_url, output_hint}. Do not read result.content or iterate content blocks. '
             'An empty display is not evidence that generation failed. Once the invocation '
             'finishes, end the turn; never invoke image generation again, including after '
             'an empty display, error, or unexpected result. Report that outcome instead; '
@@ -911,12 +929,11 @@ class CodexExecutor:
             instructions += (' Invoke the image generation tool with referenced_image_paths set to '
                 + json.dumps(reference_paths, ensure_ascii=False) + '. Do not use num_last_images_to_include.')
         inputs = [{'type': 'text', 'text': request.prompt}]
-        if not adapted and request.parameters:
-            inputs.append({'type': 'text', 'text': (
-                'Requested rendering parameters (image_options quality auto means unspecified; '
-                'output_format is an original-artifact acceptance requirement, not a native '
-                'control; do not convert or rerender to meet it): '
-                + json.dumps(request.parameters, ensure_ascii=False, sort_keys=True))})
+        width, height = request.parameters.get('width'), request.parameters.get('height')
+        if not adapted and type(width) is int and type(height) is int and min(width, height) > 0:
+            divisor = math.gcd(width, height)
+            inputs.append({'type': 'text', 'text':
+                f'Include a {width // divisor}:{height // divisor} canvas ratio in the image prompt.'})
         for ref in request.references:
             path = Path(ref['path'])
             if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_ARTIFACT_BYTES:

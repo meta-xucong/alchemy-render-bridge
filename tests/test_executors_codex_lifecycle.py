@@ -23,7 +23,7 @@ class CodexLifecycleTests(unittest.TestCase):
                     generated_under_codex_home=False, configured_codex_home=None,
                     omit_turn_completed=False, execution_timeout=3,
                     completed_item_count=1, reasoning_effort=None, service_tier='',
-                    responses_transport='auto', include_skill_instructions=True):
+                    responses_transport='auto', include_skill_instructions=True, portrait=False):
         original_bytes = (fixture_jpeg if actual_format == 'jpeg' else fixture_png)()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -58,6 +58,8 @@ for line in sys.stdin:
   assert 'savedpath' in instructions
   assert 'at most once' in instructions
   assert 'generatedimage(result)' in instructions
+  assert 'express the aspect ratio and orientation in the prompt text' in instructions
+  assert NATIVE_FIELDS in instructions
   assert 'image_url' in instructions and 'output_hint' in instructions
   assert 'do not read result.content' in instructions
   assert ('transparent_background=true' in p.get('developerInstructions','')) is INVOKE_TRANSPARENT
@@ -71,6 +73,8 @@ for line in sys.stdin:
   assert p.get('serviceTier','')==EXPECTED_SERVICE_TIER
   assert ('serviceTier' in p) is bool(EXPECTED_SERVICE_TIER)
   assert p['input'][0]['text']=='原始完整 prompt'
+  if EXPECT_PORTRAIT:
+   assert p['input'][1] == {'type':'text','text':'Include a 2:3 canvas ratio in the image prompt.'}
   assert not {'quality','output_format','input_fidelity'} & p.keys()
   assert p['sandboxPolicy']['networkAccess'] is False
   assert p['sandboxPolicy']['writableRoots']==[str(pathlib.Path.cwd())]
@@ -97,6 +101,12 @@ for line in sys.stdin:
 '''.replace('OUTPUT_DELTA_COUNT', str(output_delta_count)).replace('COMPLETED_ITEM_COUNT', str(completed_item_count)).replace('IMAGE_EVENT_TYPE', repr(image_event)).replace('IMAGE_ITEM_ID', repr(image_item_id)).replace('if IMAGE:', 'if ' + repr(image) + ':').replace('IMAGE_UNDER_CODEX_HOME', repr(generated_under_codex_home)).replace('OMIT_TURN_COMPLETED', repr(omit_turn_completed)).replace('base64.b64decode(PNG)', 'base64.b64decode(' + repr(base64.b64encode(original_bytes).decode()) + ')').replace('INVOKE_TRANSPARENT', repr(transparent and cli_version == 'codex-cli 0.163.0')).replace('HAS_REFERENCE', repr(reference)).replace('REF_NAME', repr('reference.png' if reference else '')).replace('EXPECTED_CODEX_HOME', repr(str(expected_codex_home))), encoding='utf-8')
             script.write_text(script.read_text(encoding='utf-8').replace('EXPECTED_EFFORT', repr(reasoning_effort or 'medium')), encoding='utf-8')
             script.write_text(script.read_text(encoding='utf-8').replace('EXPECTED_SERVICE_TIER', repr(service_tier)), encoding='utf-8')
+            script.write_text(script.read_text(encoding='utf-8').replace('EXPECT_PORTRAIT', repr(portrait)), encoding='utf-8')
+            allowed = ('prompt, transparent_background, referenced_image_paths, and num_last_images_to_include'
+                       if cli_version == 'codex-cli 0.163.0'
+                       else 'prompt, referenced_image_paths, and num_last_images_to_include')
+            script.write_text(script.read_text(encoding='utf-8').replace(
+                'NATIVE_FIELDS', repr('the only image tool arguments are ' + allowed + '.')), encoding='utf-8')
             reference_path = root / 'reference.png'
             references = ()
             if reference:
@@ -105,6 +115,8 @@ for line in sys.stdin:
             if terminal_failure:
                 script.write_text(script.read_text(encoding='utf-8').replace("'status':'completed','items':[item]", "'status':'failed','items':[item],'error':{'codexErrorInfo':'usageLimitExceeded'}"), encoding='utf-8')
             parameters = {'codex_adapter': 'codex_cli_imagegen_v1'}
+            if portrait:
+                parameters = {'width': 1024, 'height': 1536}
             if requested_format is not None or transparent:
                 parameters['image_options'] = {'schema_version': '1'}
                 if requested_format is not None:
@@ -167,9 +179,10 @@ for line in sys.stdin:
                         self.assertEqual(result.artifact.path.read_bytes(), original_bytes)
                         self.assertEqual(result.details['turn_id'], 'turn-fixture')
                         self.assertEqual(result.details['cli_version'], cli_version)
-                        self.assertEqual(result.details['parameter_adaptation']['transparent_background'],
-                            'native_tool_argument' if cli_version == 'codex-cli 0.163.0' and transparent else
-                            'codex_cli_default_auto' if transparent else 'native_default')
+                        if not portrait:
+                            self.assertEqual(result.details['parameter_adaptation']['transparent_background'],
+                                'native_tool_argument' if cli_version == 'codex-cli 0.163.0' and transparent else
+                                'codex_cli_default_auto' if transparent else 'native_default')
                 elif terminal_failure:
                     self.assertEqual(result.status, 'terminal_failure')
                     self.assertEqual(result.details['terminal_failure']['reason_code'], 'quota_exhausted')
@@ -223,6 +236,9 @@ for line in sys.stdin:
 
     def test_full_image_lifecycle_and_replay(self):
         self.run_fixture(True)
+
+    def test_legacy_portrait_dimensions_are_rendered_as_text(self):
+        self.run_fixture(True, portrait=True, cli_version='codex-cli 0.163.0')
 
     def test_explicit_render_effort_preserves_reference_and_native_options(self):
         self.run_fixture(True, reasoning_effort='high', reference=True,
