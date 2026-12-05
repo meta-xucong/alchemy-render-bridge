@@ -6,6 +6,7 @@ ATTENTION_MESSAGES = {
     'codex_version_not_validated': 'Use the validated local Codex version before resuming.',
     'codex_requested_user_attention': 'Inspect the local Codex approval or input request; do not start another generation.',
     'codex_single_image_event_required': 'The expected single original image was not established. Reconcile this attempt locally.',
+    'codex_image_tool_arguments_rejected': 'The Codex image tool rejected unsupported arguments before dispatch.',
     'codex_original_path_missing': 'The completed original file is unavailable. Reconcile this attempt locally.',
     'output_format_mismatch': 'The retained original does not match the requested format. Review it without regenerating.',
     'import_original': 'Generate manually and import one confirmed original for this task.',

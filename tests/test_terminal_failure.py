@@ -1,5 +1,6 @@
 """Bound terminal account failure recovery; synthetic events, no real CLI/account."""
 import json
+from datetime import date
 import unittest
 from unittest.mock import patch
 
@@ -14,7 +15,7 @@ from render_bridge.agent.journal import InstanceLock
 from render_bridge.domain import BridgeStore, DomainError, SourceScope
 from render_bridge.executors.codex import CodexExecutor, CodexConfig
 from render_bridge.executors.fake import FakeExecutor
-from render_bridge.executors.base import ExecutionRequest, AttemptFiles
+from render_bridge.executors.base import ExecutionRequest, ExecutionResult, AttemptFiles
 from render_bridge.fake import fixture_png
 
 
@@ -33,6 +34,39 @@ def failed_image_events():
         {'method': 'turn/completed', 'params': {
             'threadId': 'thread', 'turn': {'id': 'turn', 'status': 'completed'}}},
     ]
+
+
+def rejected_argument_rollout(executor, request, home, *, extra_code="", result_call_id="call"):
+    thread, turn = "thread-arguments", "turn-arguments"
+    files = AttemptFiles(executor.root, request, "codex-cli")
+    files.begin()
+    for name, proof in [
+        ("codex-thread.json", {"thread_id": thread}),
+        ("codex-turn.json", {"thread_id": thread, "turn_id": turn}),
+        ("codex-completion.json", {"thread_id": thread, "turn_id": turn, "events": [
+            {"method": "turn/completed", "params": {"threadId": thread, "turn": {"id": turn, "status": "completed"}}}
+        ]}),
+    ]:
+        (files.path / name).write_text(json.dumps(proof), encoding="utf-8")
+    today = date.today()
+    directory = home / "sessions" / str(today.year) / f"{today.month:02}" / f"{today.day:02}"
+    directory.mkdir(parents=True, exist_ok=True)
+    rows = [
+        ("session_meta", {"id": thread, "cwd": str(files.path)}),
+        ("event_msg", {"type": "task_started", "turn_id": turn}),
+        ("turn_context", {"turn_id": turn, "cwd": str(files.path)}),
+        ("response_item", {"type": "custom_tool_call", "name": "exec", "call_id": "call", "input":
+            'const result = await tools.image_gen__imagegen({size:"1024x1536", n:1, prompt:"A 2:3 study"});\n'
+            + extra_code + 'generatedImage(result);'}),
+        ("response_item", {"type": "custom_tool_call_output", "call_id": result_call_id, "output": [
+            {"type": "input_text", "text": "Script failed\nWall time 0.0 seconds\nOutput:\n"},
+            {"type": "input_text", "text": "Script error:\nunknown field `size`, expected one of "
+             "`prompt`, `transparent_background`, `referenced_image_paths`, `num_last_images_to_include` at line 1 column 7"},
+        ]}),
+        ("event_msg", {"type": "task_complete", "turn_id": turn}),
+    ]
+    (directory / f"rollout-fixture-{thread}.jsonl").write_text("".join(
+        json.dumps({"type": kind, "payload": payload}) + "\n" for kind, payload in rows), encoding="utf-8")
 
 
 class TerminalFailureTests(unittest.TestCase):
@@ -109,6 +143,53 @@ class TerminalFailureTests(unittest.TestCase):
         self.assertEqual('terminal_failed',resumed.journal.get(task)['state'])
         self.assertEqual('failed',self.store.get_task(self.scope,task)['state'])
         self.assertFalse(resumed.journal.occupied_by_other('next'))
+
+    def test_confirmed_image_tool_argument_rejection_closes_original_attempt_after_restart(self):
+        agent, executor = self.configured()
+        task = self.create("codex-image")
+        home = self.root / "codex-home"
+
+        def old_executor(request):
+            rejected_argument_rollout(executor, request, home)
+            return ExecutionResult("needs_attention", "codex_single_image_event_required")
+
+        with patch.object(executor, "preflight", return_value=None), patch.object(executor, "execute", side_effect=old_executor):
+            agent.execute_task(task)
+        before = agent.journal.get(task)
+        self.assertEqual(before["state"], "execution_unknown")
+        resumed, resumed_executor = self.configured()
+        with (
+            patch.object(CodexExecutor, "_codex_home", return_value=home),
+            patch("subprocess.Popen", side_effect=AssertionError("must not open another Codex turn")),
+        ):
+            resumed.heartbeat()
+        after = resumed.journal.get(task)
+        self.assertEqual(after["state"], "terminal_failed")
+        self.assertEqual(after["attempt_id"], before["attempt_id"])
+        remote = self.store.get_task(self.scope, task)
+        self.assertEqual(remote["state"], "failed")
+        self.assertEqual(remote["action_required_detail"]["code"], "codex_image_tool_arguments_rejected")
+        self.assertIsNone(remote["receipt_id"])
+        self.assertFalse(resumed.journal.occupied_by_other("next"))
+        self.assert_preserved(task)
+
+    def test_ambiguous_tool_outputs_and_existing_original_stay_unknown(self):
+        _, executor = self.configured()
+        for index, options in enumerate([
+            {"extra_code": 'await tools.image_gen__imagegen({prompt:"another call"});'},
+            {"result_call_id": "another-call"},
+            {},
+        ]):
+            with self.subTest(index=index):
+                home = self.root / f"codex-home-{index}"
+                req = ExecutionRequest(f"task-{index}", "attempt", "A 2:3 study", {"width": 32, "height": 32}, ())
+                rejected_argument_rollout(executor, req, home, **options)
+                if not options:
+                    original = home / "generated_images/thread-arguments/image.png"
+                    original.parent.mkdir(parents=True)
+                    original.write_bytes(fixture_png())
+                with patch.object(CodexExecutor, "_codex_home", return_value=home):
+                    self.assertIsNone(executor.recover_terminal_failure(req))
 
     def test_terminal_failure_recovery_then_new_local_execution_and_old_no_replay(self):
         agent, executor=self.configured(); task=self.create('codex-image')

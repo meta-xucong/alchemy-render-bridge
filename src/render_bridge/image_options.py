@@ -5,6 +5,13 @@ Validation never normalizes a frozen request. Omission keeps legacy identity.
 from .profiles import get_profile
 
 CODEX_ADAPTER = 'codex_cli_imagegen_v1'
+CODEX_IMAGEGEN_FIELDS = ('prompt', 'referenced_image_paths', 'num_last_images_to_include')
+
+
+def codex_imagegen_fields(cli_version: str) -> tuple[str, ...]:
+    if cli_version == 'codex-cli 0.163.0':
+        return (CODEX_IMAGEGEN_FIELDS[0], 'transparent_background', *CODEX_IMAGEGEN_FIELDS[1:])
+    return CODEX_IMAGEGEN_FIELDS
 
 
 def uses_codex_adapter(parameters: dict, profile_id: str | None) -> bool:
@@ -74,7 +81,7 @@ def codex_imagegen_arguments(parameters: dict, cli_version: str) -> dict:
     # 0.157.1 has no transparency argument and always requests ImageBackground::Auto.
     # 0.163.0 adds transparent_background (default false). Do not ask an older
     # strict tool schema to accept an argument it does not expose.
-    transparent_supported = cli_version == 'codex-cli 0.163.0'
+    transparent_supported = 'transparent_background' in codex_imagegen_fields(cli_version)
     return {
         'transparent_background': requested_transparency and transparent_supported,
         'transparent_background_mapping': (

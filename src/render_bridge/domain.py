@@ -932,8 +932,8 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
         terminal_failure = con.execute("SELECT payload FROM terminal_failures WHERE task_id=?", (row["id"],)).fetchone()
         if terminal_failure:
             evidence = json.loads(terminal_failure["payload"]).get("evidence", {})
-            if evidence.get("reason_code") == "codex_turn_timed_out":
-                code = "codex_turn_timed_out"
+            code = evidence.get("reason_code")
+            if code in {"codex_turn_timed_out", "codex_image_tool_arguments_rejected"}:
                 detail = {"code": code, "message": ATTENTION_MESSAGES[code]}
         cancel_pending_started = (state == "cancel_requested" and row["cancel_requested"]
                                   and attempt and attempt["start_grant_id"]
