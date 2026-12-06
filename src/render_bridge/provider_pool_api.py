@@ -4,6 +4,8 @@ import base64
 import binascii
 from hashlib import sha256
 import hmac
+from io import BytesIO
+from math import gcd
 import logging
 import os
 from pathlib import Path
@@ -16,10 +18,14 @@ from uuid import uuid4
 
 from fastapi import Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from PIL import Image, UnidentifiedImageError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 
-from .api import _json_request, create_app
+from .api import _declared_length, _json_request, create_app
 from .domain import DomainError, MAX_INPUT_BYTES
+from .profiles import get_profile
 from .provider_pool import PROFILE, PROVIDER_BINDING, PROVIDER_SCOPE, ProviderPoolStore, SponsoredNode
 from .provider_reward_wallet import ProviderRewardWallet, RewardWalletUnavailable
 
@@ -122,11 +128,67 @@ class EditReference(BaseModel):
     image_url: str
 
 
-class ImageEditRequest(ImageRequest):
-    images: list[EditReference] = Field(min_length=1, max_length=5)
+MAX_EDIT_REFERENCES = 5
+EDIT_FORM_LIMIT = 65536 + MAX_EDIT_REFERENCES * MAX_INPUT_BYTES
+JPEG_PNG_WEBP = {"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP"}
 
 
-def store_edit_references(store, origin, images):
+class ImageEditOptions(ImageRequest):
+    output_format: str | None = None
+
+
+class ImageEditRequest(ImageEditOptions):
+    images: list[EditReference] = Field(min_length=1, max_length=MAX_EDIT_REFERENCES)
+
+
+async def _edit_form_stream(request):
+    length = _declared_length(request)
+    if length is not None and length > EDIT_FORM_LIMIT:
+        raise DomainError("payload_too_large", 413)
+    used = 0
+    async for chunk in request.stream():
+        used += len(chunk)
+        if used > EDIT_FORM_LIMIT:
+            raise DomainError("payload_too_large", 413)
+        yield chunk
+    if length is not None and length != used:
+        raise DomainError("invalid_content_length", 400)
+
+
+async def _multipart_edit(request):
+    parser = MultiPartParser(request.headers, _edit_form_stream(request),
+                             max_files=MAX_EDIT_REFERENCES, max_fields=12, max_part_size=65536)
+    try:
+        form = await parser.parse()
+    except MultiPartException:
+        raise DomainError("invalid_multipart_edit", 422) from None
+    fields, images = {}, []
+    try:
+        for name, value in form.multi_items():
+            if isinstance(value, UploadFile):
+                if not re.fullmatch(r"image(?:\[[0-9]*\])?", name):
+                    raise DomainError("invalid_multipart_edit", 422)
+                mime = value.content_type
+                if mime not in JPEG_PNG_WEBP:
+                    raise DomainError("unsupported_media_type", 415)
+                if value.size is None or value.size > MAX_INPUT_BYTES:
+                    raise DomainError("file_too_large", 413)
+                images.append((mime, await value.read(MAX_INPUT_BYTES + 1)))
+            elif name in fields:
+                raise DomainError("invalid_multipart_edit", 422)
+            else:
+                fields[name] = 1 if name == "n" and value == "1" else value
+        if not images:
+            raise DomainError("invalid_multipart_edit", 422)
+        body = ImageEditOptions.model_validate(fields).model_dump(exclude_unset=True)
+    except ValidationError:
+        raise DomainError("invalid_request", 422) from None
+    finally:
+        await form.close()
+    return body, images
+
+
+def _decode_edit_references(images):
     decoded = []
     for image in images:
         header, separator, encoded = image["image_url"].partition(",")
@@ -139,8 +201,33 @@ def store_edit_references(store, origin, images):
         except (ValueError, binascii.Error):
             raise DomainError("invalid_reference_encoding", 422) from None
         decoded.append((header[5:-7], content))
+    return decoded
+
+
+def _convert_edit_image(content, source, target):
+    profile = get_profile(PROFILE)
+    try:
+        with Image.open(BytesIO(content), formats=[source]) as image:
+            if (getattr(image, "n_frames", 1) != 1 or max(image.size) > profile.max_dimension
+                    or image.width * image.height > profile.max_pixels):
+                raise DomainError("unsupported_reference_image", 422)
+            out = BytesIO()
+            if target == "JPEG":
+                image.convert("RGB").save(out, format=target, quality=95)
+            elif target == "WEBP":
+                image.save(out, format=target, lossless=True)
+            else:
+                image.save(out, format=target)
+            return out.getvalue()
+    except (OSError, ValueError, UnidentifiedImageError, Image.DecompressionBombError):
+        raise DomainError("unsupported_reference_image", 422) from None
+
+
+def store_edit_references(store, origin, images):
     references = []
-    for index, (mime, content) in enumerate(decoded):
+    for index, (mime, content) in enumerate(images):
+        if mime == "image/webp":
+            mime, content = "image/png", _convert_edit_image(content, "WEBP", "PNG")
         # Include the bytes so a retry with a changed source conflicts at task admission.
         key = sha256(origin.encode() + b":" + str(index).encode() + b":" + sha256(content).digest()).hexdigest()
         item = store.create_input(PROVIDER_SCOPE, {"input_key": key, "size": len(content), "mime_type": mime})
@@ -403,13 +490,40 @@ def create_provider_pool_app(store, *, provider_token, control_token, reward_rea
             return response("provider_auth_required", 401)
         if not store.edit_node:
             return before_admission()
-        body = await _json_request(request, ImageEditRequest, 65536 + 5 * 4 * ((MAX_INPUT_BYTES + 2) // 3))
-        return await submit_image(request, body, body.pop("images"))
+        types = request.headers.getlist("content-type")
+        if len(types) == 1 and types[0].split(";", 1)[0].strip().lower() == "multipart/form-data":
+            body, images = await _multipart_edit(request)
+        else:
+            limit = 65536 + MAX_EDIT_REFERENCES * 4 * ((MAX_INPUT_BYTES + 2) // 3)
+            body = await _json_request(request, ImageEditRequest, limit)
+            images = await asyncio.to_thread(_decode_edit_references, body.pop("images"))
+        return await submit_image(request, body, images)
 
     async def submit_image(request, body, images=()):
-        if (body["model"] != MODEL or body.get("n", 1) != 1 or body.get("size", "auto") != "auto"
-                or body.get("quality", "auto") != "auto" or body.get("response_format", "b64_json") != "b64_json"):
+        size, quality = body.get("size", "auto"), body.get("quality", "auto")
+        output_format = body.get("output_format")
+        if (body["model"] != MODEL or body.get("n", 1) != 1 or body.get("response_format", "b64_json") != "b64_json"
+                or not images and (size != "auto" or quality != "auto")
+                or quality not in {"auto", "low", "medium", "high"} or output_format not in {None, "png", "jpeg", "webp"}):
             return response("unsupported_image_request", 400)
+        prompt = body["prompt"]
+        parameters = {"width": 32, "height": 32, "codex_adapter": "codex_cli_imagegen_v1"}
+        if size != "auto":
+            match = re.fullmatch(r"([1-9][0-9]{0,3})x([1-9][0-9]{0,3})", size)
+            if match is None:
+                return response("unsupported_image_request", 400)
+            width, height = map(int, match.groups())
+            profile = get_profile(PROFILE)
+            if max(width, height) > profile.max_dimension or width * height > profile.max_pixels:
+                return response("unsupported_image_request", 400)
+            divisor = gcd(width, height)
+            prompt += f"\n\nUse a {width // divisor}:{height // divisor} canvas ({size} requested)."
+            if len(prompt) > 16000:
+                return response("invalid_request", 422)
+        if images and (quality != "auto" or output_format is not None):
+            parameters["image_options"] = {"schema_version": "1", "quality": quality}
+            if output_format is not None:
+                parameters["image_options"]["output_format"] = output_format
         keys = request.headers.getlist("idempotency-key")
         if keys and (len(keys) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", keys[0])):
             return response("invalid_idempotency_key", 400)
@@ -418,7 +532,7 @@ def create_provider_pool_app(store, *, provider_token, control_token, reward_rea
         task_payload = {
             "schema_version": "1", "origin_key": origin, "binding_id": PROVIDER_BINDING,
             "operation": "image.generate", "execution_profile_id": PROFILE, "execution_profile_revision": "1",
-            "prompt": body["prompt"], "parameters": {"width": 32, "height": 32, "codex_adapter": "codex_cli_imagegen_v1"},
+            "prompt": prompt, "parameters": parameters,
             "references": references, "output_slot": {"slot_id": "primary", "count": 1}, "routing": "bridge_only",
             "deadline": (datetime.fromtimestamp(store.clock(), timezone.utc) + timedelta(minutes=12)).isoformat(),
         }
@@ -475,6 +589,9 @@ def create_provider_pool_app(store, *, provider_token, control_token, reward_rea
             image, media_type = await asyncio.to_thread(store.get_artifact_content, PROVIDER_SCOPE, receipt["artifact_id"])
             if len(image) != receipt["size"] or media_type != receipt["mime_type"] or not media_type.startswith("image/"):
                 return response("provider_artifact_mismatch", 409)
+            if output_format and media_type != f"image/{output_format}":
+                image = await asyncio.to_thread(_convert_edit_image, image,
+                                                JPEG_PNG_WEBP[media_type], JPEG_PNG_WEBP[f"image/{output_format}"])
         except (DomainError, OSError, sqlite3.Error):
             # Preserve the existing facade's post-admission status class so
             # an upstream 5xx policy cannot start another paid generation.

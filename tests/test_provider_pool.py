@@ -505,3 +505,100 @@ def test_pool_requires_own_database(tmp_path):
     store.close()
     with pytest.raises(ValueError, match="dedicated provider database"):
         ProviderPoolStore(database, tmp_path / "provider-objects")
+
+
+
+@pytest.mark.parametrize("transport", ["json", "sdk-multipart", "single-multipart"])
+def test_uploaded_edit_uses_existing_reference_and_delivery_contract(tmp_path, transport):
+    async def scenario():
+        pool = ProviderPoolStore(tmp_path / "pool.sqlite3", tmp_path / "objects", edit_node="fixture-edit")
+        try:
+            sponsor = SponsoredNode(SharedNodeIdentity("alchemy", "parent", "executor"), 41)
+            invitation = pool.issue_node_invite(sponsor)["invite_code"]
+            node = pool.pair(invitation, "fixture-edit", "worker", sponsor)
+            identity = pool.shared_node_from_token(node["node_token"])
+            pool.enable_bound_node(identity, sponsor, 41)
+            async def sponsor_for(_):
+                return sponsor
+            app = create_provider_pool_app(pool, provider_token=PROVIDER, control_token=CONTROL,
+                reward_read_token=REWARD_READ, resolve_sponsor=sponsor_for, resolve_claim_owner=None,
+                account_binding_loader=None, completion_timeout=5)
+            async with local_client(app) as client:
+                token = node["node_token"]
+                await heartbeat(client, token, 1)
+                src = fixture_png(32, 32)
+                second = fixture_png(32, 48)
+                images = [src, second] if transport == "sdk-multipart" else [src]
+                headers = {**auth(PROVIDER), "Idempotency-Key": "isolated-edit-key"}
+                endpoint = "/v1/images/edits"
+                if transport == "json":
+                    kwargs = {"json": {**IMAGE, "images": [
+                        {"image_url": "data:image/png;base64," + base64.b64encode(src).decode()}]}}
+                else:
+                    data = {**IMAGE, "n": "1", "quality": "high", "output_format": "png"}
+                    if transport == "sdk-multipart":
+                        data["size"] = "1024x1536"
+                    field = "image[]" if transport == "sdk-multipart" else "image"
+                    kwargs = {"data": data, "files": [(field, ("reference.png", b, "image/png")) for b in images]}
+                result = asyncio.create_task(client.post(endpoint, headers=headers, **kwargs))
+                offer = await wait_for_offer(client, token, result)
+                with pool._read_transaction() as con:
+                    row = con.execute("SELECT payload FROM tasks WHERE id=?", (offer["task_id"],)).fetchone()
+                    frozen = json.loads(row["payload"])
+                assert frozen["operation"] == "image.generate"
+                assert len(frozen["references"]) == len(images)
+                for ref, expected in zip(frozen["references"], images):
+                    assert len(ref["input_ref"]) > 6 and ref["role"] == "reference"
+                    with pool._read_transaction() as con:
+                        row = con.execute("SELECT file_name,payload FROM inputs WHERE id=?", (ref["input_ref"],)).fetchone()
+                        assert pool._read_bytes(row["file_name"], json.loads(row["payload"])) == expected
+                if transport == "sdk-multipart":
+                    assert "2:3" in frozen["prompt"]
+                if transport != "json":
+                    assert frozen["parameters"]["image_options"]["quality"] == "high"
+                execution = await start(client, token, offer)
+                await deliver(client, token, offer, execution, src)
+                response = await result
+                assert response.status_code == 200, response.text
+                assert base64.b64decode(response.json()["data"][0]["b64_json"]) == src
+                repeated = await client.post(endpoint, headers=headers, **kwargs)
+                assert repeated.status_code == 200
+                assert repeated.json()["data"] == response.json()["data"]
+                with pool._read_transaction() as con:
+                    assert con.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 1
+                    assert con.execute("SELECT COUNT(*) FROM receipts").fetchone()[0] == 1
+        finally:
+            pool.close()
+
+    asyncio.run(scenario())
+
+
+def test_multipart_edit_rejects_bad_upload_and_unavailable_node_before_execution(tmp_path):
+    async def scenario():
+        pool = ProviderPoolStore(tmp_path / "pool.sqlite3", tmp_path / "objects", edit_node="fixture-edit")
+        try:
+            async def no_sponsor(_):
+                return None
+            app = create_provider_pool_app(pool, provider_token=PROVIDER, control_token=CONTROL,
+                reward_read_token=REWARD_READ, resolve_sponsor=no_sponsor, resolve_claim_owner=None,
+                account_binding_loader=None, completion_timeout=1)
+            png = fixture_png(32, 32)
+            async with local_client(app) as client:
+                valid = [("image[]", ("reference.png", png, "image/png"))]
+                unauthorized = await client.post("/v1/images/edits", data=IMAGE, files=valid)
+                assert unauthorized.status_code == 401
+                wrong = await client.post("/v1/images/edits", headers=auth(PROVIDER), data=IMAGE,
+                    files=[("image[]", ("reference.txt", b"not an image", "text/plain"))])
+                assert wrong.status_code == 415
+                missing = await client.post("/v1/images/edits", headers=auth(PROVIDER), data=IMAGE,
+                    files=[("unsupported", (None, "text"))])
+                assert missing.status_code == 422
+                unavailable = await client.post("/v1/images/edits", headers=auth(PROVIDER), data=IMAGE, files=valid)
+                assert unavailable.status_code == 503
+                assert unavailable.json()["error"]["code"] == "bridge_busy_before_admission"
+                with pool._read_transaction() as con:
+                    assert con.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+        finally:
+            pool.close()
+
+    asyncio.run(scenario())
