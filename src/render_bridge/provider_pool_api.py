@@ -1,7 +1,11 @@
 """Opt-in OpenAI Images facade for the dedicated RenderBridge node pool."""
 import asyncio
 import base64
+import binascii
+from hashlib import sha256
 import hmac
+from io import BytesIO
+from math import gcd
 import logging
 import os
 from pathlib import Path
@@ -12,13 +16,18 @@ from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
-from fastapi import Request
+from fastapi import Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from PIL import Image, UnidentifiedImageError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 
-from .api import _json_request, create_app
-from .domain import DomainError
+from .api import _declared_length, _json_request, create_app
+from .domain import DomainError, MAX_INPUT_BYTES
+from .profiles import get_profile
 from .provider_pool import PROFILE, PROVIDER_BINDING, PROVIDER_SCOPE, ProviderPoolStore, SponsoredNode
+from .provider_reward_wallet import ProviderRewardWallet, RewardWalletUnavailable
 
 
 MODEL = "gpt-image-2"
@@ -36,18 +45,24 @@ def configured_app():
             raise ValueError("Missing provider service setting: " + name)
         settings[name] = value
     signing_secret = os.environ.get("RENDERBRIDGE_PROVIDER_ALCHEMY_STATUS_SECRET")
+    wallet_token = os.environ.get("RENDERBRIDGE_PROVIDER_404TOKEN_WALLET_TOKEN")
     automatic = os.environ.get("RENDERBRIDGE_PROVIDER_AUTO_BINDING") == "1"
     if not signing_secret and not automatic:
         raise ValueError("Manual binding requires the Alchemy status signing secret")
     if signing_secret and signing_secret in (settings["API_TOKEN"], settings["CONTROL_TOKEN"], settings["REWARD_READ_TOKEN"]):
         raise ValueError("Provider service credentials must be distinct")
+    if wallet_token and wallet_token in (settings["API_TOKEN"], settings["CONTROL_TOKEN"],
+                                         settings["REWARD_READ_TOKEN"], signing_secret):
+        raise ValueError("The wallet reward credential must be distinct")
     root = Path(settings["STATE_DIR"])
     if not root.is_absolute():
         raise ValueError("Provider STATE_DIR must be an absolute path")
     confirmation_seconds = float(os.environ.get("RENDERBRIDGE_PROVIDER_CONFIRMATION_SECONDS", "1.5"))
-    store = ProviderPoolStore(root / "pool.sqlite3", root / "objects", confirmation_seconds=confirmation_seconds)
+    store = ProviderPoolStore(root / "pool.sqlite3", root / "objects", confirmation_seconds=confirmation_seconds,
+                              edit_node=os.environ.get("RENDERBRIDGE_PROVIDER_EDIT_NODE"))
     sponsor = AlchemyBridgeSponsorClient()
     status = AlchemyNodeAccountStatusClient(signing_secret=signing_secret) if signing_secret else None
+    wallet = ProviderRewardWallet(wallet_token) if wallet_token else None
     async def unavailable(_):
         return {"available": False, "bound": False, "account_user_id": None}
 
@@ -56,7 +71,8 @@ def configured_app():
         reward_read_token=settings["REWARD_READ_TOKEN"], resolve_sponsor=sponsor.resolve,
         resolve_claim_owner=None, account_binding_loader=status.status_for if status else unavailable,
         link_alchemy_account=True, allow_automatic_binding=automatic, automatic_only=not status,
-        completion_timeout=float(os.environ.get("RENDERBRIDGE_PROVIDER_COMPLETION_TIMEOUT", "180")))
+        completion_timeout=float(os.environ.get("RENDERBRIDGE_PROVIDER_COMPLETION_TIMEOUT", "180")),
+        reward_wallet=wallet)
     lifespan = app.router.lifespan_context
 
     @asynccontextmanager
@@ -69,6 +85,8 @@ def configured_app():
                 await sponsor.close()
                 if status:
                     await status.close()
+                if wallet:
+                    await wallet.close()
             finally:
                 store.close()
 
@@ -105,6 +123,119 @@ class ImageRequest(BaseModel):
     response_format: str = "b64_json"
 
 
+class EditReference(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    image_url: str
+
+
+MAX_EDIT_REFERENCES = 5
+EDIT_FORM_LIMIT = 65536 + MAX_EDIT_REFERENCES * MAX_INPUT_BYTES
+JPEG_PNG_WEBP = {"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP"}
+
+
+class ImageEditOptions(ImageRequest):
+    output_format: str | None = None
+
+
+class ImageEditRequest(ImageEditOptions):
+    images: list[EditReference] = Field(min_length=1, max_length=MAX_EDIT_REFERENCES)
+
+
+async def _edit_form_stream(request):
+    length = _declared_length(request)
+    if length is not None and length > EDIT_FORM_LIMIT:
+        raise DomainError("payload_too_large", 413)
+    used = 0
+    async for chunk in request.stream():
+        used += len(chunk)
+        if used > EDIT_FORM_LIMIT:
+            raise DomainError("payload_too_large", 413)
+        yield chunk
+    if length is not None and length != used:
+        raise DomainError("invalid_content_length", 400)
+
+
+async def _multipart_edit(request):
+    parser = MultiPartParser(request.headers, _edit_form_stream(request),
+                             max_files=MAX_EDIT_REFERENCES, max_fields=12, max_part_size=65536)
+    try:
+        form = await parser.parse()
+    except MultiPartException:
+        raise DomainError("invalid_multipart_edit", 422) from None
+    fields, images = {}, []
+    try:
+        for name, value in form.multi_items():
+            if isinstance(value, UploadFile):
+                if not re.fullmatch(r"image(?:\[[0-9]*\])?", name):
+                    raise DomainError("invalid_multipart_edit", 422)
+                mime = value.content_type
+                if mime not in JPEG_PNG_WEBP:
+                    raise DomainError("unsupported_media_type", 415)
+                if value.size is None or value.size > MAX_INPUT_BYTES:
+                    raise DomainError("file_too_large", 413)
+                images.append((mime, await value.read(MAX_INPUT_BYTES + 1)))
+            elif name in fields:
+                raise DomainError("invalid_multipart_edit", 422)
+            else:
+                fields[name] = 1 if name == "n" and value == "1" else value
+        if not images:
+            raise DomainError("invalid_multipart_edit", 422)
+        body = ImageEditOptions.model_validate(fields).model_dump(exclude_unset=True)
+    except ValidationError:
+        raise DomainError("invalid_request", 422) from None
+    finally:
+        await form.close()
+    return body, images
+
+
+def _decode_edit_references(images):
+    decoded = []
+    for image in images:
+        header, separator, encoded = image["image_url"].partition(",")
+        if not separator or not re.fullmatch(r"data:image/(png|jpeg);base64", header):
+            raise DomainError("inline_reference_image_required", 422)
+        if len(encoded) > 4 * ((MAX_INPUT_BYTES + 2) // 3):
+            raise DomainError("file_too_large", 413)
+        try:
+            content = base64.b64decode(encoded, validate=True)
+        except (ValueError, binascii.Error):
+            raise DomainError("invalid_reference_encoding", 422) from None
+        decoded.append((header[5:-7], content))
+    return decoded
+
+
+def _convert_edit_image(content, source, target):
+    profile = get_profile(PROFILE)
+    try:
+        with Image.open(BytesIO(content), formats=[source]) as image:
+            if (getattr(image, "n_frames", 1) != 1 or max(image.size) > profile.max_dimension
+                    or image.width * image.height > profile.max_pixels):
+                raise DomainError("unsupported_reference_image", 422)
+            out = BytesIO()
+            if target == "JPEG":
+                image.convert("RGB").save(out, format=target, quality=95)
+            elif target == "WEBP":
+                image.save(out, format=target, lossless=True)
+            else:
+                image.save(out, format=target)
+            return out.getvalue()
+    except (OSError, ValueError, UnidentifiedImageError, Image.DecompressionBombError):
+        raise DomainError("unsupported_reference_image", 422) from None
+
+
+def store_edit_references(store, origin, images):
+    references = []
+    for index, (mime, content) in enumerate(images):
+        if mime == "image/webp":
+            mime, content = "image/png", _convert_edit_image(content, "WEBP", "PNG")
+        # Include the bytes so a retry with a changed source conflicts at task admission.
+        key = sha256(origin.encode() + b":" + str(index).encode() + b":" + sha256(content).digest()).hexdigest()
+        item = store.create_input(PROVIDER_SCOPE, {"input_key": key, "size": len(content), "mime_type": mime})
+        store.put_input_content(PROVIDER_SCOPE, item["input_id"], content)
+        references.append({"input_ref": item["input_id"], "role": "reference"})
+    return references
+
+
 class DeliveryResponse(JSONResponse):
     def __init__(self, content, acknowledge):
         super().__init__(content, headers={"Cache-Control": "no-store"})
@@ -123,7 +254,7 @@ class DeliveryResponse(JSONResponse):
 def create_provider_pool_app(store, *, provider_token, control_token, reward_read_token,
                              resolve_sponsor, resolve_claim_owner, account_binding_loader,
                              completion_timeout=180, poll_interval=0.05, link_alchemy_account=False,
-                             allow_automatic_binding=False, automatic_only=False):
+                             allow_automatic_binding=False, automatic_only=False, reward_wallet=None):
     """Attach isolated provider routes; identity and claim verification are server adapters."""
     secrets = (provider_token, control_token, reward_read_token)
     if any(type(secret) is not str or not secret.isascii() or len(secret) < 16 for secret in secrets) or len(set(secrets)) != 3:
@@ -217,6 +348,39 @@ def create_provider_pool_app(store, *, provider_token, control_token, reward_rea
             return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     if link_alchemy_account:
+        @app.get("/bridge/provider-pool/v1/rewards")
+        @app.post("/bridge/provider-pool/v1/rewards/claim")
+        async def account_rewards(request: Request, before: int | None = Query(None, gt=0, lt=2**53)):
+            claim = request.method == "POST"
+            if claim and (request.url.query or request.headers.getlist("content-length") not in ([], ["0"])
+                          or request.headers.get("transfer-encoding")):
+                return response("invalid_provider_reward_request", 400)
+            if reward_wallet is None:
+                return response("provider_reward_wallet_disabled", 503)
+            owner = await sponsor(request)
+            if owner is None:
+                return response("alchemy_binding_required", 403)
+            # Automatic-only pools already use the live official Alchemy sponsor verifier.
+            if not automatic_only:
+                status = await account_binding_loader(owner.identity)
+                if not isinstance(status, dict) or status.get("available") is not True:
+                    return response("alchemy_binding_unavailable", 503)
+                if status.get("bound") is not True or status.get("account_user_id") != owner.owner:
+                    return response("alchemy_binding_mismatch", 403)
+            try:
+                pending, receipts = await asyncio.to_thread(store.pending_reward_deliveries, owner.owner)
+                if claim:
+                    value = {"added_images": 0, "amount": "0.00", "has_more": pending > len(receipts)}
+                    if receipts:
+                        value.update(await reward_wallet.credit(owner.owner, receipts))
+                        await asyncio.to_thread(store.confirm_reward_wallet_receipts, receipts)
+                else:
+                    value = await reward_wallet.history(owner.owner, before)
+                    value["pending_images"] = pending
+            except (RewardWalletUnavailable, sqlite3.Error):
+                return response("provider_reward_wallet_unavailable", 503, retryable=True)
+            return JSONResponse(value, headers={"Cache-Control": "no-store", "Vary": "X-Alchemy-Node-Token"})
+
         @app.get("/bridge/provider-pool/v1/binding/sponsor")
         async def linked_sponsor(request: Request):
             owner = await sponsor(request)
@@ -318,18 +482,58 @@ def create_provider_pool_app(store, *, provider_token, control_token, reward_rea
         if not authenticated(request, provider_token):
             return response("provider_auth_required", 401)
         body = await _json_request(request, ImageRequest, 65536)
-        if (body["model"] != MODEL or body.get("n", 1) != 1 or body.get("size", "auto") != "auto"
-                or body.get("quality", "auto") != "auto" or body.get("response_format", "b64_json") != "b64_json"):
+        return await submit_image(request, body)
+
+    @app.post("/v1/images/edits")
+    async def edit(request: Request):
+        if not authenticated(request, provider_token):
+            return response("provider_auth_required", 401)
+        if not store.edit_node:
+            return before_admission()
+        types = request.headers.getlist("content-type")
+        if len(types) == 1 and types[0].split(";", 1)[0].strip().lower() == "multipart/form-data":
+            body, images = await _multipart_edit(request)
+        else:
+            limit = 65536 + MAX_EDIT_REFERENCES * 4 * ((MAX_INPUT_BYTES + 2) // 3)
+            body = await _json_request(request, ImageEditRequest, limit)
+            images = await asyncio.to_thread(_decode_edit_references, body.pop("images"))
+        return await submit_image(request, body, images)
+
+    async def submit_image(request, body, images=()):
+        size, quality = body.get("size", "auto"), body.get("quality", "auto")
+        output_format = body.get("output_format")
+        if (body["model"] != MODEL or body.get("n", 1) != 1 or body.get("response_format", "b64_json") != "b64_json"
+                or not images and (size != "auto" or quality != "auto")
+                or quality not in {"auto", "low", "medium", "high"} or output_format not in {None, "png", "jpeg", "webp"}):
             return response("unsupported_image_request", 400)
+        prompt = body["prompt"]
+        parameters = {"width": 32, "height": 32, "codex_adapter": "codex_cli_imagegen_v1"}
+        if size != "auto":
+            match = re.fullmatch(r"([1-9][0-9]{0,3})x([1-9][0-9]{0,3})", size)
+            if match is None:
+                return response("unsupported_image_request", 400)
+            width, height = map(int, match.groups())
+            profile = get_profile(PROFILE)
+            if max(width, height) > profile.max_dimension or width * height > profile.max_pixels:
+                return response("unsupported_image_request", 400)
+            divisor = gcd(width, height)
+            prompt += f"\n\nUse a {width // divisor}:{height // divisor} canvas ({size} requested)."
+            if len(prompt) > 16000:
+                return response("invalid_request", 422)
+        if images and (quality != "auto" or output_format is not None):
+            parameters["image_options"] = {"schema_version": "1", "quality": quality}
+            if output_format is not None:
+                parameters["image_options"]["output_format"] = output_format
         keys = request.headers.getlist("idempotency-key")
         if keys and (len(keys) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", keys[0])):
             return response("invalid_idempotency_key", 400)
         origin = "provider-" + (keys[0] if keys else uuid4().hex)
+        references = await asyncio.to_thread(store_edit_references, store, origin, images) if images else []
         task_payload = {
             "schema_version": "1", "origin_key": origin, "binding_id": PROVIDER_BINDING,
             "operation": "image.generate", "execution_profile_id": PROFILE, "execution_profile_revision": "1",
-            "prompt": body["prompt"], "parameters": {"width": 32, "height": 32, "codex_adapter": "codex_cli_imagegen_v1"},
-            "references": [], "output_slot": {"slot_id": "primary", "count": 1}, "routing": "bridge_only",
+            "prompt": prompt, "parameters": parameters,
+            "references": references, "output_slot": {"slot_id": "primary", "count": 1}, "routing": "bridge_only",
             "deadline": (datetime.fromtimestamp(store.clock(), timezone.utc) + timedelta(minutes=12)).isoformat(),
         }
         try:
@@ -385,6 +589,9 @@ def create_provider_pool_app(store, *, provider_token, control_token, reward_rea
             image, media_type = await asyncio.to_thread(store.get_artifact_content, PROVIDER_SCOPE, receipt["artifact_id"])
             if len(image) != receipt["size"] or media_type != receipt["mime_type"] or not media_type.startswith("image/"):
                 return response("provider_artifact_mismatch", 409)
+            if output_format and media_type != f"image/{output_format}":
+                image = await asyncio.to_thread(_convert_edit_image, image,
+                                                JPEG_PNG_WEBP[media_type], JPEG_PNG_WEBP[f"image/{output_format}"])
         except (DomainError, OSError, sqlite3.Error):
             # Preserve the existing facade's post-admission status class so
             # an upstream 5xx policy cannot start another paid generation.

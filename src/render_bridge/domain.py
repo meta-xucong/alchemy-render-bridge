@@ -1376,8 +1376,11 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
                     delivery_ack_at=COALESCE(delivery_ack_at,?),updated_at=?
                     WHERE attempt_key=?""",
                     (payload["decision"], ack_at, ack_at, self._shared_hash(attempt["id"])))
+            self._after_receipt_ack(con, scope, row, payload)
             return self._receipt_view(con, row)
 
+    def _after_receipt_ack(self, con, scope, receipt, payload):
+        """Allow a specialized store to record delivery alongside its acknowledgement."""
 
     def pending_dispatches(self, scope, limit=10):
         """Read handoff records, not an execution/claim queue."""

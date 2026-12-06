@@ -18,6 +18,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS provider_pool_sponsors (
     reference TEXT PRIMARY KEY, owner INTEGER NOT NULL, pool TEXT NOT NULL,
     node TEXT NOT NULL, executor TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS provider_pool_sponsors_by_owner ON provider_pool_sponsors(owner);
 CREATE TABLE IF NOT EXISTS provider_pool_bindings (
     node TEXT NOT NULL, executor TEXT NOT NULL, owner INTEGER NOT NULL,
     PRIMARY KEY(node, executor));
@@ -36,6 +37,14 @@ CREATE TABLE IF NOT EXISTS provider_pool_handoffs (
 CREATE TABLE IF NOT EXISTS provider_pool_qualified_receipts (
     receipt_id TEXT PRIMARY KEY REFERENCES receipts(id), proof_id TEXT NOT NULL UNIQUE,
     node TEXT NOT NULL, executor TEXT NOT NULL, images INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS provider_pool_reward_deliveries (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT, receipt_id TEXT NOT NULL UNIQUE REFERENCES receipts(id),
+    sponsor_ref TEXT NOT NULL REFERENCES provider_pool_sponsors(reference),
+    started_at REAL NOT NULL, delivered_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS provider_reward_deliveries_by_sponsor
+    ON provider_pool_reward_deliveries(sponsor_ref, sequence);
+CREATE TABLE IF NOT EXISTS provider_pool_reward_wallet_confirmations (
+    receipt_id TEXT PRIMARY KEY REFERENCES provider_pool_reward_deliveries(receipt_id));
 """
 
 
@@ -53,7 +62,8 @@ def automatic_node_id(identity):
 
 
 class ProviderPoolStore(BridgeStore):
-    def __init__(self, database: Path, objects: Path, *, confirmation_seconds=1.5, **kwargs):
+    def __init__(self, database: Path, objects: Path, *, confirmation_seconds=1.5, edit_node=None, **kwargs):
+        self.edit_node = edit_node
         if not 0 < confirmation_seconds <= 2:
             raise ValueError("A provider reservation must confirm within two seconds")
         database = Path(database)
@@ -313,6 +323,11 @@ class ProviderPoolStore(BridgeStore):
         # transaction, before a reservation can become visible to a node.
         return bool(self._shared_free_nodes(con, *self._scope(scope), profile_id, now))
 
+    def _eligible_task_slots(self, task, slots):
+        if json.loads(task["payload"])["references"]:
+            return [slot for slot in slots if slot[1] == self.edit_node]
+        return slots
+
     def _task_digest(self, payload):
         # Deadline belongs to the first accepted submission. Retries compare the
         # same input even when received at a different wall-clock time.
@@ -405,6 +420,45 @@ class ProviderPoolStore(BridgeStore):
             con.execute("INSERT INTO provider_pool_qualified_receipts VALUES(?,?,?,?,1)",
                         (receipt_id, proof_id, row["node_id"], row["executor"]))
             return True
+
+    def _after_receipt_ack(self, con, scope, receipt, payload):
+        # Only the dedicated facade acknowledges its emitted, verified single-image responses.
+        if (scope != PROVIDER_SCOPE or payload["decision"] != "accepted"
+                or payload["reason_code"] != "sub2api_image_response_sent"
+                or payload["client_receipt_id"] != "facade-" + receipt["task_id"]):
+            return
+        attempt = con.execute("SELECT id FROM attempts WHERE task_id=?", (receipt["task_id"],)).fetchone()
+        if attempt is None:
+            return
+        row = con.execute("""SELECT m.provider_ref,e.started_at,e.delivery_ack_at
+            FROM node_execution_ledger e
+            JOIN shared_node_metadata m ON (m.pool_id,m.node_id,m.executor)=(e.pool_id,e.node_id,e.executor)
+            JOIN provider_pool_sponsors s ON s.reference=m.provider_ref
+            JOIN provider_pool_bindings b ON (b.node,b.executor,b.owner)=(e.node_id,e.executor,s.owner)
+            JOIN provider_pool_linked_accounts l ON (l.node,l.executor)=(e.node_id,e.executor)
+            WHERE e.attempt_key=? AND e.pool_id=? AND e.profile=? AND e.state='succeeded'
+              AND e.delivery_ack='accepted' AND e.artifact_count=1 AND e.delivery_ack_at IS NOT NULL""",
+                          (self._shared_hash(attempt["id"]), self.provider_pool_id, PROFILE)).fetchone()
+        if row is not None:
+            con.execute("""INSERT INTO provider_pool_reward_deliveries
+                (receipt_id,sponsor_ref,started_at,delivered_at) VALUES(?,?,?,?)
+                ON CONFLICT(receipt_id) DO NOTHING""",
+                (receipt["id"], row["provider_ref"], row["started_at"], row["delivery_ack_at"]))
+
+    def pending_reward_deliveries(self, owner):
+        with self._read_transaction() as con:
+            query = """FROM provider_pool_reward_deliveries d
+                JOIN provider_pool_sponsors s ON s.reference=d.sponsor_ref
+                LEFT JOIN provider_pool_reward_wallet_confirmations wallet USING(receipt_id)
+                WHERE s.owner=? AND wallet.receipt_id IS NULL"""
+            count = con.execute("SELECT COUNT(*) " + query, (owner,)).fetchone()[0]
+            rows = con.execute("SELECT d.receipt_id " + query + " ORDER BY d.sequence LIMIT 100", (owner,)).fetchall()
+        return count, [row["receipt_id"] for row in rows]
+
+    def confirm_reward_wallet_receipts(self, receipts):
+        with self._transaction() as con:
+            con.executemany("""INSERT INTO provider_pool_reward_wallet_confirmations (receipt_id)
+                VALUES (?) ON CONFLICT(receipt_id) DO NOTHING""", ((receipt,) for receipt in receipts))
 
     def _node_execution_counts(self, con, pool_id, node_id, executor):
         counts = super()._node_execution_counts(con, pool_id, node_id, executor)

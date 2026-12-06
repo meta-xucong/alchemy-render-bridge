@@ -525,6 +525,9 @@ class SharedPoolMixin:
         return self._shared_free_nodes_for_pools(
             con, (membership["pool_id"] for membership in memberships), profile_id, now)
 
+    def _eligible_task_slots(self, task, slots):
+        return slots
+
     def _shared_free_nodes_for_pools(self, con, pool_ids, profile_id, now):
         result = []
         for pool_id in pool_ids:
@@ -1120,7 +1123,7 @@ class SharedPoolMixin:
                     if contract not in free_slots_by_contract:
                         free_slots_by_contract[contract] = self._shared_free_nodes_for_pools(
                             con, pool_ids, profile_id, now)
-                    slots = free_slots_by_contract[contract]
+                    slots = self._eligible_task_slots(task, free_slots_by_contract[contract])
                     if not slots:
                         continue
                     tasks.close()

@@ -92,3 +92,108 @@ def test_withhold_first_pull_and_recover_after_login(tmp_path):
     gate.observe_heartbeat(True)
     time = 154
     assert gate.can_poll() is False
+
+
+
+def test_account_rpc_timeout_has_distinct_status():
+    class Session:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def send(self, message):
+            pass
+
+        def request(self, method, params):
+            if method == 'account/read':
+                raise TimeoutError
+            return {}
+
+    assert check_account('codex', session_factory=Session) == 'timed_out'
+
+
+@pytest.mark.parametrize('timeout_source', ['account', 'cli'])
+def test_only_verified_account_health_survives_a_brief_timeout(tmp_path, timeout_source):
+    config = SimpleNamespace(executable='codex', enabled=True, model='image',
+                             approval_policy='on-request', accepted_cli_version='codex-cli 0.163.0',
+                             image_capability_verified=True, tool_policy_verified=True)
+    registry = SimpleNamespace(executors={'codex-image': SimpleNamespace(config=config)},
+                               account_health_probe_enabled=False, health_revalidation_generation=0)
+    now = 0
+    status = 'timed_out'
+    cli_timed_out = timeout_source == 'cli'
+
+    def probe_cli(_):
+        if cli_timed_out:
+            return {'code': 'codex_unavailable', 'health_reason': 'probe_failed', 'timed_out': True}
+        return {'cli_version': config.accepted_cli_version, 'schema_version_matches': True,
+                'stdio_advertised': True}
+
+    reporter = ProfileHealthReporter(AgentJournal(tmp_path), registry, clock=lambda: now, codex_probe=probe_cli)
+    gate = ManagedAccountGate(reporter, tmp_path / 'status.json', 123, check=lambda _: status)
+
+    def tick():
+        report = reporter.reports()[0]
+        gate.observe_heartbeat(True)
+        return report
+
+    first_timeout = tick()
+    assert not gate.can_poll()
+    assert first_timeout['health'] == 'unavailable'
+
+    now, status, cli_timed_out = 30, 'ready', False
+    verified = tick()
+    assert gate.can_poll()
+    assert verified['evidence_kind'] == 'account_status'
+
+    now, status, cli_timed_out = 60, 'timed_out', timeout_source == 'cli'
+    assert tick() == verified
+    assert gate.can_poll()
+
+    now = 90
+    assert not gate.can_poll()
+    expired = tick()
+    assert expired['health'] == 'unavailable'
+    assert expired['report_revision'] > verified['report_revision']
+
+    now, status, cli_timed_out = 120, 'ready', False
+    recovered = tick()
+    assert gate.can_poll()
+    assert recovered['report_revision'] > expired['report_revision']
+
+    now, status = 150, 'usage_unavailable'
+    assert tick()['health'] == 'unavailable'
+    assert not gate.can_poll()
+    now, status = 180, 'timed_out'
+    assert tick()['health'] == 'unavailable'
+    assert not gate.can_poll()
+
+
+def test_explicit_execution_auth_failure_revokes_timeout_grace(tmp_path):
+    config = SimpleNamespace(executable='codex', enabled=True, model='image',
+                             approval_policy='on-request', accepted_cli_version='codex-cli 0.163.0',
+                             image_capability_verified=True, tool_policy_verified=True)
+    registry = SimpleNamespace(executors={'codex-image': SimpleNamespace(config=config)},
+                               account_health_probe_enabled=False, health_revalidation_generation=0)
+    status = 'ready'
+    reporter = ProfileHealthReporter(AgentJournal(tmp_path), registry, clock=lambda: 0,
+        codex_probe=lambda _: {'cli_version': config.accepted_cli_version,
+                               'schema_version_matches': True, 'stdio_advertised': True})
+    gate = ManagedAccountGate(reporter, tmp_path / 'status.json', 123, check=lambda _: status)
+    assert reporter.reports()[0]['health'] == 'available'
+    gate.observe_heartbeat(True)
+    assert gate.can_poll()
+
+    reporter.record_result('codex-image', ExecutionResult('terminal_failure', 'x',
+        details={'profile_health_reason': 'auth_unavailable'}), 'attempt')
+    status = 'timed_out'
+    assert not gate.can_poll()
+    report = reporter.reports()[0]
+    gate.observe_heartbeat(True)
+    assert (report['health'], report['reason_code']) == ('unavailable', 'auth_unavailable')
+    assert not gate.can_poll()
