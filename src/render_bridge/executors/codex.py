@@ -61,8 +61,11 @@ def probe_codex(executable: str = 'codex') -> dict:
                                          text=True, encoding='utf-8', timeout=10, env=env, check=False)
         except (OSError, subprocess.TimeoutExpired) as exc:
             reason = 'tool_missing' if isinstance(exc, FileNotFoundError) else 'probe_failed'
-            return {'status': 'needs_attention', 'code': 'codex_unavailable',
-                    'health_reason': reason, 'image_generation_verified': False}
+            result = {'status': 'needs_attention', 'code': 'codex_unavailable',
+                      'health_reason': reason, 'image_generation_verified': False}
+            if isinstance(exc, subprocess.TimeoutExpired):
+                result['timed_out'] = True
+            return result
         value = version.stdout.strip()
         supported = (version.returncode == 0 and value in SUPPORTED_CLI_VERSIONS
                      and help_result.returncode == 0)

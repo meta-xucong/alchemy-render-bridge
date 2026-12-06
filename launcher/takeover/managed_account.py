@@ -26,6 +26,8 @@ def check_account(executable, *, session_factory=StdioSession):
                                          {'supportsLunaReserve': False, 'excludeResetCreditDetails': True})
                 allowed = limits.get('ordinaryUsageAllowed') if isinstance(limits, dict) else None
                 return 'ready' if allowed is True else 'usage_unavailable' if allowed is False else 'unverified'
+    except TimeoutError:
+        return 'timed_out'
     except Exception:
         return 'unverified'
 
@@ -45,6 +47,8 @@ class ManagedAccountGate:
 
     def probe(self, executable, _cwd):
         self.status = self.check(executable)
+        if self.status == 'timed_out':
+            raise TimeoutError
         journal = self.reporter.journal
         fault = journal.health_fault('codex-image')
         account_fault = fault is not None and fault['reason'] in ('auth_unavailable', 'quota_exhausted')
@@ -64,11 +68,14 @@ class ManagedAccountGate:
         report = self._ready_report()
         if report is not None and report['report_revision'] != self.last_revision:
             self.last_revision = report['report_revision']
-            self.publish('unverified' if not self._verified(report) and self.status == 'ready' else self.status)
+            status = self.status
+            if status == 'timed_out':
+                status = 'ready' if self._verified(report) else 'checking'
+            self.publish('unverified' if not self._verified(report) and status == 'ready' else status)
 
     def can_poll(self):
         report = self._ready_report()
-        return self.connected and report is not None and self._verified(report)
+        return self.connected and report is not None and self.reporter.verified_account_report() is report
 
     def _ready_report(self):
         checked = self.reporter.last_probe
