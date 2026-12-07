@@ -456,19 +456,19 @@ index 7462756..f93773b 100644
                          pass  # Outbound HTTPS polling retries after the interval.
                      time.sleep(args.interval)
 diff --git a/render_bridge/agent/health.py b/render_bridge/agent/health.py
-index 8c641e4..6b8e300 100644
+index b160080..41d7279 100644
 --- a/render_bridge/agent/health.py
 +++ b/render_bridge/agent/health.py
-@@ -70,7 +70,6 @@ class ProfileHealthReporter:
-                                 evidence = 'account_status'
-                             elif allowed is False:
-                                 health, reason, evidence = 'unavailable', 'probe_failed', 'account_status'
--                                self.journal.record_health_fault(name, reason, 'status-'+str(self.clock()), self.registry.health_revalidation_generation)
-                             elif self.journal.health_fault(name) is None:
-                                 health, reason, evidence = 'unknown', 'unverified', 'none'
+@@ -89,7 +89,6 @@ class ProfileHealthReporter:
+                                     evidence = 'account_status'
+                                 elif allowed is False:
+                                     health, reason, evidence = 'unavailable', 'probe_failed', 'account_status'
+-                                    self.journal.record_health_fault(name, reason, 'status-'+str(self.clock()), self.registry.health_revalidation_generation)
+                                 elif self.journal.health_fault(name) is None:
+                                     health, reason, evidence = 'unknown', 'unverified', 'none'
                      # These flags are only pre-existing local acceptance gates, not
-@@ -78,9 +77,13 @@ class ProfileHealthReporter:
-                 fault = self.journal.health_fault(name)
+@@ -105,9 +104,13 @@ class ProfileHealthReporter:
+                         'unavailable', 'probe_failed', 'local_probe')
                  if fault and health == 'available':
                      if fault['reason'] == 'tool_missing' or evidence == 'account_status' or (revalidated and self.registry.health_revalidation_generation > fault['generation']):
 -                        self.journal.clear_health_fault(name)
@@ -479,9 +479,9 @@ index 8c641e4..6b8e300 100644
 +                            # A single provider observation is one revision. Future
 +                            # local preflight reports must not replay it as new failures.
 +                            self.journal.clear_health_fault(name, fault['evidence_id'])
+                 if name == 'codex-image':
+                     self.account_verified_at = self.clock() if health == 'available' and evidence == 'account_status' else None
                  reports.append(dict(profile_id=name, profile_revision='1',
-                     report_revision=self.journal.next_health_revision(name),
-                     health=health, reason_code=reason, evidence_kind=evidence,
 diff --git a/render_bridge/agent/journal.py b/render_bridge/agent/journal.py
 index 94dd15f..1bcc6ff 100644
 --- a/render_bridge/agent/journal.py
@@ -1936,7 +1936,7 @@ index 293b161..8656ae0 100644
      def _record_health(self, con, scope, node, executor, profiles, reports):
          from .domain import _fail, _integer
 diff --git a/render_bridge/domain.py b/render_bridge/domain.py
-index d003bd6..ab00bc2 100644
+index 604b7d5..c60d592 100644
 --- a/render_bridge/domain.py
 +++ b/render_bridge/domain.py
 @@ -45,6 +45,20 @@ _MIMES = {"image/png": "PNG", "image/jpeg": "JPEG"}
@@ -1983,7 +1983,7 @@ index d003bd6..ab00bc2 100644
                  "authorization": authorization,
                  "last_seen_at": _utc(row["seen"]) if row else None,
                  "heartbeat_timeout_seconds": 90,
-@@ -836,7 +857,7 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
+@@ -842,7 +863,7 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
                      WHERE h.source=? AND h.workspace=? ORDER BY h.seen DESC LIMIT 1""",
                                     (source, workspace)).fetchone()
                  profile_id = payload["execution_profile_id"]
@@ -1992,7 +1992,7 @@ index d003bd6..ab00bc2 100644
                          or node["state"] not in {"available", "busy"}
                          or profile_id not in json.loads(node["profiles"])):
                      _fail("node_unavailable", 503)
-@@ -886,12 +907,27 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
+@@ -893,12 +914,27 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
              self._check_node_active(con, scope, node_id, executor_instance, required=True)
              heartbeat = con.execute("SELECT * FROM node_heartbeats WHERE source=? AND workspace=? AND node=? AND executor=?",
                                      (source, workspace, node_id, executor_instance)).fetchone()
@@ -2023,7 +2023,7 @@ index d003bd6..ab00bc2 100644
              for row in rows:
                  if self._profile(row).id in profiles:
                      return {"task_id": row["id"]}
-@@ -902,18 +938,15 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
+@@ -909,18 +945,15 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
          return get_profile(json.loads(task["payload"]).get("execution_profile_id", "fake-image"))
  
      def _task_view(self, con, row):
@@ -2049,8 +2049,8 @@ index d003bd6..ab00bc2 100644
          receipt = con.execute("SELECT * FROM receipts WHERE task_id=?", (row["id"],)).fetchone()
          ack = None
          if receipt:
-@@ -929,8 +962,7 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
-                 code = "codex_turn_timed_out"
+@@ -936,8 +969,7 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
+             if code in {"codex_turn_timed_out", "codex_image_tool_arguments_rejected"}:
                  detail = {"code": code, "message": ATTENTION_MESSAGES[code]}
          cancel_pending_started = (state == "cancel_requested" and row["cancel_requested"]
 -                                  and attempt and attempt["start_grant_id"]
@@ -2059,7 +2059,7 @@ index d003bd6..ab00bc2 100644
          if detail is None and (state in {"awaiting_user", "execution_unknown"} or cancel_pending_started):
              code = ("execution_reconciliation_overdue" if execution_lease_expired else
                      attention["code"] if attention else
-@@ -940,7 +972,7 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
+@@ -947,7 +979,7 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
          return {
              "remote_task_id": row["id"], "origin_key": row["origin_key"],
              "task_digest": row["digest"], "state": state,

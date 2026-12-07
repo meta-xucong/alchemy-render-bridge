@@ -193,10 +193,10 @@ index c190606..5c0cc17 100644
          """Forward a one-time account challenge through this node's bearer credential."""
          return self.request("POST", "/reward-claims/confirm",
 diff --git a/render_bridge/executors/codex.py b/render_bridge/executors/codex.py
-index a2cd475..2101b5d 100644
+index 98590b4..30aeacd 100644
 --- a/render_bridge/executors/codex.py
 +++ b/render_bridge/executors/codex.py
-@@ -907,9 +907,12 @@ class CodexExecutor:
+@@ -928,9 +928,12 @@ class CodexExecutor:
          if native_options['transparent_background']:
              instructions += ' Invoke the image generation tool with transparent_background=true and preserve alpha transparency.'
          if adapted and request.references:
@@ -210,9 +210,9 @@ index a2cd475..2101b5d 100644
 +                             ' attached originals. Omit referenced_image_paths. Do not open or reattach'
 +                             ' images with any other tool before generating.')
          inputs = [{'type': 'text', 'text': request.prompt}]
-         if not adapted and request.parameters:
-             inputs.append({'type': 'text', 'text': (
-@@ -921,7 +924,10 @@ class CodexExecutor:
+         width, height = request.parameters.get('width'), request.parameters.get('height')
+         if not adapted and type(width) is int and type(height) is int and min(width, height) > 0:
+@@ -941,7 +944,10 @@ class CodexExecutor:
              path = Path(ref['path'])
              if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_ARTIFACT_BYTES:
                  raise ValueError('Reference original unavailable')
