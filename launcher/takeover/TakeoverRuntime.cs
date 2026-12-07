@@ -152,6 +152,18 @@ internal sealed class RouteStatus
     internal bool StatusReceived;
 }
 
+internal sealed class CodexAccountStatus
+{
+    internal string Status = "checking";
+    internal bool CanPoll;
+    internal bool? Connected;
+    internal string Account;
+    internal string Quota;
+    internal string Stage;
+    internal string Error;
+    internal DateTimeOffset? LastSuccess;
+}
+
 internal sealed class TakeoverRuntime : IDisposable
 {
     private readonly TakeoverProfile profile;
@@ -160,6 +172,7 @@ internal sealed class TakeoverRuntime : IDisposable
     private readonly object lifetimeLock = new object();
     private readonly List<ManagedWorker> owned = new List<ManagedWorker>();
     private readonly WorkerJob job = new WorkerJob();
+    private readonly string codexProbeSession = Guid.NewGuid().ToString("N");
     private bool shutdownRequested;
 
     internal TakeoverRuntime(TakeoverProfile profile)
@@ -176,32 +189,49 @@ internal sealed class TakeoverRuntime : IDisposable
     internal int ProviderViewerPort { get { return profile.ProviderViewerPort == 0 ? 8767 : profile.ProviderViewerPort; } }
     internal RouteProfile ProviderRoute { get { return profile.Routes.Single(route => route.Kind == "pull"); } }
 
-    internal string ReadCodexAccountStatus()
+    internal CodexAccountStatus ReadCodexAccountStatus(string kind)
     {
-        if (Simulation) return "simulation";
-        var values = new List<string>();
+        if (Simulation) return new CodexAccountStatus { Status = "simulation", CanPoll = true };
         int owner;
         using (var process = Process.GetCurrentProcess()) owner = process.Id;
-        foreach (var route in profile.Routes)
+        var file = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "codex-account-" + kind + ".json");
+        try
         {
-            var file = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "codex-account-" + route.Kind + ".json");
-            try
-            {
-                if (DateTime.UtcNow - File.GetLastWriteTimeUtc(file) > TimeSpan.FromSeconds(65))
-                    continue;
-                var data = RouteProfile.ReadJson(file);
-                if (Object.Equals(Count(data, "owner"), owner))
-                    values.Add(StringValue(data, "status"));
-            }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
-            catch (InvalidDataException) { }
-            catch (ArgumentException) { }
+            var data = RouteProfile.ReadJson(file);
+            if (!Object.Equals(Count(data, "owner"), owner) || StringValue(data, "session") != codexProbeSession)
+                return new CodexAccountStatus();
+            object connected, canPoll;
+            data.TryGetValue("connected", out connected);
+            data.TryGetValue("can_poll", out canPoll);
+            DateTimeOffset? heartbeat = ReadUnixDate(data, "heartbeat_at");
+            bool fresh = heartbeat.HasValue && Math.Abs((DateTimeOffset.UtcNow - heartbeat.Value).TotalSeconds) <= 75;
+            return new CodexAccountStatus {
+                Status = fresh ? StringValue(data, "status") : "checking",
+                CanPoll = fresh && Object.Equals(canPoll, true),
+                Connected = fresh ? connected as bool? : null,
+                Account = StringValue(data, "account"),
+                Quota = StringValue(data, "quota"),
+                Stage = StringValue(data, "stage"),
+                Error = StringValue(data, "error"),
+                LastSuccess = ReadUnixDate(data, "last_success_at")
+            };
         }
-        if (values.Contains("login_required")) return "login_required";
-        if (values.Contains("usage_unavailable")) return "usage_unavailable";
-        if (values.Contains("unverified")) return "unverified";
-        return values.Count == profile.Routes.Length && values.All(value => value == "ready") ? "ready" : "checking";
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        catch (ArgumentException) { }
+        catch (InvalidOperationException) { }
+        return new CodexAccountStatus();
+    }
+
+    private static DateTimeOffset? ReadUnixDate(Dictionary<string, object> data, string key)
+    {
+        object value;
+        long seconds;
+        if (data.TryGetValue(key, out value) &&
+            Int64.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture), out seconds) &&
+            seconds >= 0 && seconds < 253402300800L)
+            return DateTimeOffset.FromUnixTimeSeconds(seconds);
+        return null;
     }
 
     internal Process StartCodexLogin()
@@ -403,7 +433,11 @@ internal sealed class TakeoverRuntime : IDisposable
         info.EnvironmentVariables.Remove("BRIDGE_NODE_TOKEN");
         info.EnvironmentVariables.Remove("BRIDGE_NODE_ACCESS_KEY");
         if (Simulation) info.EnvironmentVariables.Remove("BRIDGE_HTTP_PROXY");
-        else info.EnvironmentVariables["CODEX_HOME"] = profile.CodexHome;
+        else
+        {
+            info.EnvironmentVariables["CODEX_HOME"] = profile.CodexHome;
+            info.EnvironmentVariables["RENDERBRIDGE_CODEX_PROBE_SESSION"] = codexProbeSession;
+        }
         if (route.SharedWorker)
             info.Arguments += " --status-port " + new Uri(route.StatusUrl).Port;
         else

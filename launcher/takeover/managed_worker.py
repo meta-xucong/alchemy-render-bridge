@@ -1,14 +1,71 @@
 """Bound the original Worker to this launcher without interrupting a task."""
 import ctypes
 from ctypes import wintypes
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import importlib
 import importlib.util
 import os
 from pathlib import Path
 import sys
+from threading import Event, Lock, Thread
 import time
 from types import SimpleNamespace
+
+
+@contextmanager
+def maintain_provider_binding(enroll, recoverable_errors, *, renew_interval=20, retry_interval=5):
+    """Keep Alchemy enrollment fresh even while the Worker cannot pull tasks."""
+    ready = Event()
+    stopping = Event()
+
+    def renew():
+        try:
+            while not stopping.is_set():
+                try:
+                    enroll()
+                except recoverable_errors:
+                    ready.clear()
+                    delay = retry_interval
+                else:
+                    ready.set()
+                    delay = renew_interval
+                if stopping.wait(delay):
+                    return
+        finally:
+            ready.clear()
+
+    thread = Thread(target=renew, name='provider-binding-renewal')
+    thread.start()
+
+    def is_current():
+        if not thread.is_alive():
+            raise RuntimeError('Provider binding renewal stopped unexpectedly')
+        return ready.is_set()
+
+    try:
+        yield is_current
+    finally:
+        stopping.set()
+        thread.join()
+
+
+def poll_while_open(client, next_task, closing, binding_current, refresh_heartbeat=None):
+    if closing():
+        raise KeyboardInterrupt
+    gate = getattr(client, 'managed_account_gate', None)
+    if gate is not None:
+        if refresh_heartbeat is not None and gate.heartbeat_due():
+            refresh_heartbeat()
+        if not gate.can_poll():
+            return None
+    if binding_current is not None and not binding_current():
+        return None
+    if closing():
+        raise KeyboardInterrupt
+    offer = client.next_provider_task() if binding_current is not None else next_task(client)
+    if closing():
+        raise KeyboardInterrupt
+    return offer
 
 
 def main():
@@ -52,7 +109,10 @@ def main():
         return any(not handle or win.WaitForSingleObject(handle, 0) != wait_timeout
                    for handle in (owner_handle, stop_handle))
 
-    try:
+    with ExitStack() as cleanup:
+        for handle in (owner_handle, stop_handle):
+            if handle:
+                cleanup.callback(win.CloseHandle, handle)
         if closing():
             return 0
         job = win.OpenJobObjectW(1, False, job_name)  # JOB_OBJECT_ASSIGN_PROCESS
@@ -93,33 +153,21 @@ def main():
         module = importlib.import_module(module_name)
         client = getattr(module, routes[module_name])
         next_task = client.next_task
-        provider_binding = None
-        binding_ready = False
-        binding_checked_at = float("-inf")
-
-        def provider_binding_current():
-            nonlocal binding_ready, binding_checked_at
-            if provider_binding is None:
-                return True
-            if time.monotonic() - binding_checked_at >= (20 if binding_ready else 5):
-                from render_bridge.provider_binding_desktop import BindingUnavailable
-                import httpx
-                try:
-                    provider_binding.automatic_enroll()
-                    binding_ready = True
-                except (BindingUnavailable, httpx.HTTPError, OSError, ValueError, KeyError, TypeError):
-                    binding_ready = False
-                binding_checked_at = time.monotonic()
-            return binding_ready
+        binding_current = None
 
         if worker_args[:1] == ['--automatic-provider-binding']:
-            from render_bridge.provider_binding_desktop import DesktopProviderBinding
+            import httpx
+            from render_bridge.provider_binding_desktop import BindingUnavailable, DesktopProviderBinding
             if module_name != 'render_bridge.agent.pool_node' or len(worker_args) < 4:
                 raise ValueError('Invalid automatic provider worker arguments')
             _, endpoint, alchemy_state, *worker_args = worker_args
             state_dir = worker_args[worker_args.index('--state-dir') + 1]
             provider_binding = DesktopProviderBinding(endpoint, alchemy_state, state_dir)
-            while not closing() and not provider_binding_current():
+            binding_current = cleanup.enter_context(maintain_provider_binding(
+                provider_binding.automatic_enroll,
+                (BindingUnavailable, httpx.HTTPError, OSError, ValueError, KeyError, TypeError),
+            ))
+            while not closing() and not binding_current():
                 if stop_wait(1000):
                     return 0
             if closing():
@@ -150,19 +198,8 @@ def main():
                 raise KeyboardInterrupt
 
         def next_while_open(self):
-            if closing():
-                raise KeyboardInterrupt
-            gate = getattr(self, 'managed_account_gate', None)
-            if gate is not None and not gate.can_poll():
-                return None
-            if not provider_binding_current():
-                return None
-            if closing():
-                raise KeyboardInterrupt
-            offer = self.next_provider_task() if provider_binding is not None else next_task(self)
-            if closing():
-                raise KeyboardInterrupt
-            return offer
+            return poll_while_open(self, next_task, closing, binding_current,
+                                   getattr(self, 'refresh_managed_heartbeat', None))
 
         client.next_task = next_while_open
         module.time = SimpleNamespace(monotonic=time.monotonic, time=time.time, sleep=poll_sleep)
@@ -171,34 +208,40 @@ def main():
         class ManagedNode(node_type):
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, **kwargs)
-                if self.registry.get('codex-image') is None:
+                executor = self.registry.get('codex-image')
+                if executor is None:
                     return
-                from managed_account import ManagedAccountGate
+                from managed_account import ManagedAccountGate, SharedAccountProbe
                 from render_bridge.agent.health import ProfileHealthReporter
                 if self.health_reporter is None:
                     self.health_reporter = ProfileHealthReporter(self.journal, self.registry)
-                kind = 'pool' if module_name == 'render_bridge.agent.pool_node' and provider_binding is None else 'pull'
+                kind = 'pool' if module_name == 'render_bridge.agent.pool_node' and binding_current is None else 'pull'
                 path = Path(__file__).with_name('codex-account-' + kind + '.json')
-                self.client.managed_account_gate = ManagedAccountGate(self.health_reporter, path, int(owner))
+                probe = SharedAccountProbe(path.parent, executor.config.executable,
+                                           os.environ['RENDERBRIDGE_CODEX_PROBE_SESSION'],
+                                           expected_version=executor.config.accepted_cli_version)
+                self.client.managed_account_gate = ManagedAccountGate(self.health_reporter, path, int(owner), probe)
+                self._managed_heartbeat_lock = Lock()
+                self.client.refresh_managed_heartbeat = self.heartbeat
+                probe.start()
+                cleanup.callback(probe.close)
 
             def heartbeat(self):
                 if not self._worker_running and closing():
                     # Publish the final state without starting a new Codex health probe.
                     self.health_reporter = None
                     return super().heartbeat()
-                connected = super().heartbeat()
                 gate = getattr(self.client, 'managed_account_gate', None)
-                if gate is not None:
+                if gate is None:
+                    return super().heartbeat()
+                with self._managed_heartbeat_lock:
+                    connected = super().heartbeat()
                     gate.observe_heartbeat(connected)
-                return connected
+                    return connected
 
         module.NodeAgent = ManagedNode
         # Existing run loops close their own HTTP clients and status server.
         return module.main(worker_args)
-    finally:
-        for handle in (stop_handle, owner_handle):
-            if handle:
-                win.CloseHandle(handle)
 
 
 if __name__ == '__main__':

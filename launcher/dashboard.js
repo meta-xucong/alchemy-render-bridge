@@ -1,22 +1,31 @@
-(css) => {
+(css, alchemyUrl, providerUrl) => {
     if (window !== window.top || location.pathname !== "/" || location.hostname !== "127.0.0.1")
         return;
-    const page = { "8766": "alchemy", "8767": "provider" }[location.port];
+    const page = location.href === alchemyUrl ? "alchemy" : location.href === providerUrl ? "provider" : null;
     if (!page) return;
 
     document.addEventListener("DOMContentLoaded", () => {
         const byId = (id) => document.getElementById(id);
         const header = document.querySelector("body > header");
-        if (!header || (page === "alchemy" ? !byId("current") : !byId("history-title"))) return;
+        const nodePage = Boolean(byId("current") && byId("node"));
+        if (!header || (!nodePage && (page === "alchemy" || !byId("history-title")))) return;
 
         const style = document.createElement("style");
         style.textContent = css;
         document.head.append(style);
-        document.documentElement.dataset.renderbridge = page;
-        if (page === "alchemy") arrangeAlchemy(header, byId);
+        const root = document.documentElement;
+        root.dataset.renderbridge = nodePage ? "alchemy" : page;
+        if (window.chrome?.webview) {
+            root.dataset.rbCodexBlocked = "";
+            window.chrome.webview.addEventListener("message", ({ data }) => {
+                if (data === "rb-codex-ready") delete root.dataset.rbCodexBlocked;
+                if (data === "rb-codex-blocked") root.dataset.rbCodexBlocked = "";
+            });
+        }
+        if (nodePage) arrangeNode(header, byId, page === "alchemy" ? "Alchemy 节点" : "404token 节点");
     }, { once: true });
 
-    function arrangeAlchemy(header, byId) {
+    function arrangeNode(header, byId, title) {
         const current = byId("current").closest("section");
         const account = byId("accountBinding")?.closest("section");
         const codex = byId("codexHealth")?.closest("section");
@@ -28,7 +37,7 @@
         const heading = header.querySelector("h1");
         if (!node || !heading) return;
 
-        heading.textContent = "Alchemy 节点";
+        heading.textContent = title;
         if (updated) header.querySelector(".row")?.append(updated);
         if (tracking && metrics) metrics.append(tracking);
 
