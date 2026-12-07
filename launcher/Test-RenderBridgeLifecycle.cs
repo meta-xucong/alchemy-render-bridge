@@ -39,6 +39,69 @@ internal static class TestRenderBridgeLifecycle
         await CheckPage(view, "!!document.getElementById('" + element + "')", element);
     }
 
+    private static async Task CheckCodexGate(Type type, Form window, WebView2 view, string selector)
+    {
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var display = type.GetMethod("DisplayCodexAccountStatus", flags);
+        var reportType = display.GetParameters()[0].ParameterType;
+        Action<string, bool> show = (status, canPoll) =>
+        {
+            var report = Activator.CreateInstance(reportType, true);
+            reportType.GetField("Status", flags).SetValue(report, status);
+            reportType.GetField("CanPoll", flags).SetValue(report, canPoll);
+            reportType.GetField("Connected", flags).SetValue(report, true);
+            reportType.GetField("Account", flags).SetValue(report, status == "login_required" ? "signed_out" : "signed_in");
+            reportType.GetField("Quota", flags).SetValue(report, status == "ready" ? "available" : "unknown");
+            reportType.GetField("Stage", flags).SetValue(report, "quota");
+            reportType.GetField("Error", flags).SetValue(report, status == "retrying" ? "timeout" : "");
+            display.Invoke(window, new[] { report });
+        };
+        var notice = (Label)type.GetField("codexAccountNotice", flags).GetValue(window);
+        var account = (Button)type.GetField("codexAccountButton", flags).GetValue(window);
+        var timer = (Timer)type.GetField("nodeStatusTimer", flags).GetValue(window);
+        string badge = "document.querySelector('" + selector + "')";
+        await CheckPage(view, "document.readyState === 'complete' && !!" + badge +
+            " && document.documentElement.hasAttribute('data-renderbridge')" +
+            " && !document.documentElement.hasAttribute('data-rb-codex-blocked')",
+            "initial worker status " + selector);
+        timer.Stop();
+        try
+        {
+            show("login_required", false);
+            if (!notice.Visible || !notice.Text.Contains("当前无法生图") || !notice.Text.Contains("节点 Codex 未登录") ||
+                notice.BackColor.R <= notice.BackColor.G || notice.ForeColor.R <= notice.ForeColor.G)
+                throw new InvalidOperationException("The red Codex sign-in warning is missing.");
+            await CheckPage(view, "getComputedStyle(" + badge + ").display === 'none'", "blocked worker " + selector);
+
+            show("retrying", false);
+            if (!notice.Visible || !notice.Text.Contains("正在重试") || !account.Text.Contains("正在重试") || account.Enabled)
+                throw new InvalidOperationException("A transient failure should retry without offering sign-in.");
+            await CheckPage(view, "getComputedStyle(" + badge + ").display === 'none'", "retrying worker " + selector);
+
+            show("retrying", true);
+            if (!notice.Text.Contains("读取额度超时") || !notice.Text.Contains("上次结果仍有效") ||
+                !account.Text.Contains("可接单"))
+                throw new InvalidOperationException("A fresh proof must be shown during a retry.");
+            await CheckPage(view, "getComputedStyle(" + badge + ").display !== 'none'", "fresh cached proof " + selector);
+
+            show("waiting_heartbeat", false);
+            if (!notice.Text.Contains("核验已通过") || !account.Text.Contains("正在同步"))
+                throw new InvalidOperationException("A verified account awaiting the node heartbeat should be shown as synchronizing.");
+            await CheckPage(view, "getComputedStyle(" + badge + ").display === 'none'", "waiting for heartbeat " + selector);
+
+            show("ready", true);
+            if (!notice.Visible || !notice.Text.Contains("连接 已连接 · 账号 已登录 · 额度 可用"))
+                throw new InvalidOperationException("The node connection, account and quota labels are missing.");
+            await CheckPage(view, "getComputedStyle(" + badge + ").display !== 'none'", "ready worker " + selector);
+            Console.WriteLine("Verified Codex warning and recovery for " + selector);
+        }
+        finally
+        {
+            show("simulation", true);
+            timer.Start();
+        }
+    }
+
     private static async Task CheckPage(WebView2 view, string condition, string label)
     {
         var time = Stopwatch.StartNew();
@@ -89,9 +152,11 @@ internal static class TestRenderBridgeLifecycle
                         CheckIcon(tray.Icon, logo);
                     }
                     await CheckDashboard(view, "node");
+                    await CheckCodexGate(type, window, view, ".rb-node-status > .rb-badge");
                     var provider = (Button)type.GetField("sub2ApiPageButton", flags).GetValue(window);
                     provider.PerformClick();
                     await CheckDashboard(view, "provider-worker");
+                    await CheckCodexGate(type, window, view, "#provider-worker");
                     if (args.Length > 1)
                     {
                         const string link = "document.querySelector('a[href=\"/binding/\"]')";

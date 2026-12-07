@@ -26,6 +26,7 @@ internal sealed class RenderBridgeLauncher : Form
     private bool? alchemyStatusListening;
     private bool showingStatusUnavailable;
     private readonly Button codexAccountButton;
+    private readonly Label codexAccountNotice;
     private bool codexLoginPending;
 #else
     private const string InstanceName = @"Local\AlchemyRenderBridge.Manager";
@@ -192,7 +193,11 @@ internal sealed class RenderBridgeLauncher : Form
         codexAccountButton.Size = new Size(148, 36);
         codexAccountButton.Click += async delegate { await SignInToCodexAsync(); };
         toolbar.Controls.Add(codexAccountButton);
-        RefreshCodexAccountStatus();
+        codexAccountNotice = new Label {
+            Dock = DockStyle.Top, Height = 54, Padding = new Padding(24, 0, 12, 0),
+            Font = new Font(Font, FontStyle.Bold), TextAlign = ContentAlignment.MiddleLeft,
+            AccessibleRole = AccessibleRole.Alert, Visible = false
+        };
 #endif
 
         pageStatus = new Label();
@@ -220,6 +225,10 @@ internal sealed class RenderBridgeLauncher : Form
         // the top toolbar and bottom status bar instead of covering their content.
         Controls.Add(webView);
         Controls.Add(pageStatus);
+#if TAKEOVER_V11
+        Controls.Add(codexAccountNotice);
+        RefreshCodexAccountStatus();
+#endif
         Controls.Add(toolbar);
         toolbar.Resize += delegate { LayoutToolbarButtons(toolbar); };
         LayoutToolbarButtons(toolbar);
@@ -378,17 +387,63 @@ internal sealed class RenderBridgeLauncher : Form
 #if TAKEOVER_V11
     private void RefreshCodexAccountStatus()
     {
-        string status = takeover.ReadCodexAccountStatus();
-        bool ready = status == "ready";
-        codexAccountButton.Visible = !takeover.Simulation;
+        DisplayCodexAccountStatus(takeover.ReadCodexAccountStatus(showingProviderStatsPage ? "pull" : "pool"));
+    }
+
+    private void DisplayCodexAccountStatus(CodexAccountStatus report)
+    {
+        string status = report.Status;
+        bool ready = report.CanPoll;
+        bool simulation = status == "simulation";
+        bool retrying = status == "retrying";
+        bool synchronizing = status == "waiting_heartbeat";
+        codexAccountButton.Visible = !simulation;
         codexAccountButton.Text = codexLoginPending ? "Codex 登录中…" :
-            ready ? "Codex 已就绪" :
-            status == "login_required" ? "登录 Codex" :
+            ready && !retrying ? "Codex 已就绪" :
+            status == "login_required" ? "登录节点 Codex" :
             status == "usage_unavailable" ? "Codex 使用受限" :
-            status == "unverified" ? "重新登录 Codex" : "检查 Codex…";
-        codexAccountButton.Enabled = !exiting && !codexLoginPending &&
-            (status == "login_required" || status == "unverified");
-        GlassTheme.ConfigureButton(codexAccountButton, ready ? GlassButtonStyle.Ready : GlassButtonStyle.Secondary);
+            status == "tool_unavailable" ? "节点 CLI 不可用" :
+            retrying && ready ? "Codex 可接单" :
+            retrying ? "正在重试…" : synchronizing ? "正在同步…" : "检查 Codex…";
+        codexAccountButton.Enabled = !exiting && !codexLoginPending && status == "login_required";
+        GlassTheme.ConfigureButton(codexAccountButton, ready && !retrying ? GlassButtonStyle.Ready : GlassButtonStyle.Secondary);
+
+        bool pending = status == "checking" || retrying || synchronizing;
+        if (!simulation)
+        {
+            string message = status == "login_required"
+                ? "当前无法生图 · 节点 Codex 未登录，请点击「登录节点 Codex」。"
+                : status == "usage_unavailable" ? "当前无法生图 · 节点 Codex 使用受限。"
+                : status == "tool_unavailable" ? "当前无法生图 · 节点 Codex CLI 不可用。"
+                : retrying && ready ? "核验正在重试 · 上次结果仍有效，可以接单。"
+                : report.Connected == false ? "节点连接正在重试 · 暂停接新单。"
+                : retrying ? "Codex 核验正在重试 · 暂停接新单，恢复后自动接单。"
+                : synchronizing ? "Codex 核验已通过 · 正在同步接单状态。"
+                : ready ? "节点 Codex 已就绪，可以接单。" : "接单状态待确认 · 正在核验节点 Codex。";
+            string connection = report.Connected == true ? "已连接" : report.Connected == false ? "重试中" : "待确认";
+            string account = report.Account == "signed_in" ? "已登录" : report.Account == "signed_out" ? "未登录" :
+                ready ? "上次已登录" : "待确认";
+            string quota = report.Quota == "available" ? "可用" : report.Quota == "restricted" ? "受限" :
+                ready ? "上次可用" : "待确认";
+            string phase = report.Stage == "initialize" ? "启动 Codex" : report.Stage == "account" ? "读取账号" :
+                report.Stage == "quota" ? "读取额度" : report.Stage == "cli" ? "检查 CLI" : "";
+            string failure = report.Error == "timeout" ? "超时" : report.Error == "transport" ? "连接异常" :
+                report.Error == "unexpected_reply" ? "响应异常" :
+                report.Error == "credential_changed" ? "状态有变化" : "";
+            string last = report.LastSuccess.HasValue ? report.LastSuccess.Value.ToLocalTime().ToString("MM-dd HH:mm:ss") : "暂无";
+            codexAccountNotice.Text = message + "\n连接 " + connection + " · 账号 " + account +
+                " · 额度 " + quota + (phase.Length > 0 && failure.Length > 0 ? " · " + phase + failure : "") +
+                " · 最近核验成功 " + last;
+            codexAccountNotice.ForeColor = pending ? Color.FromArgb(116, 72, 8) :
+                ready ? Color.FromArgb(24, 83, 65) : Color.FromArgb(135, 24, 38);
+            codexAccountNotice.BackColor = pending ? Color.FromArgb(255, 243, 211) :
+                ready ? Color.FromArgb(225, 245, 236) : Color.FromArgb(255, 223, 227);
+        }
+        codexAccountNotice.Visible = !simulation;
+
+        string currentPage = showingProviderStatsPage ? ProviderStatsPageUrl : LocalStatusPageUrl;
+        if (pageInitialized && webView.Source != null && webView.Source.AbsoluteUri == currentPage)
+            webView.CoreWebView2.PostWebMessageAsString(ready || simulation ? "rb-codex-ready" : "rb-codex-blocked");
     }
 
     private async Task SignInToCodexAsync()
@@ -494,7 +549,8 @@ internal sealed class RenderBridgeLauncher : Form
                     dashboardStyles += "\n:root[data-renderbridge] { --rb-wallpaper: url(\"data:image/webp;base64," +
                         Convert.ToBase64String(File.ReadAllBytes(wallpaper)) + "\"); }";
                 string dashboard = "(" + File.ReadAllText(scriptPath) + ")(" +
-                    serializer.Serialize(dashboardStyles) + ");";
+                    serializer.Serialize(dashboardStyles) + "," + serializer.Serialize(LocalStatusPageUrl) + "," +
+                    serializer.Serialize(ProviderStatsPageUrl) + ");";
                 await webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(dashboard);
             }
             if (exiting) return;
@@ -548,6 +604,7 @@ internal sealed class RenderBridgeLauncher : Form
         }
 
 #if TAKEOVER_V11
+        RefreshCodexAccountStatus();
         if (showingProviderStatsPage && takeover.ProviderRoute.AutomaticProviderBinding)
         {
             pageStatus.Text = "404token 本机节点状态已加载。";
@@ -570,6 +627,7 @@ internal sealed class RenderBridgeLauncher : Form
         showingProviderStatsPage = false;
         SetActivePageButtons();
 #if TAKEOVER_V11
+        RefreshCodexAccountStatus();
         RefreshNodeButtonState();
 #endif
         if (!pageInitialized)
@@ -590,6 +648,7 @@ internal sealed class RenderBridgeLauncher : Form
         showingProviderStatsPage = true;
         SetActivePageButtons();
 #if TAKEOVER_V11
+        RefreshCodexAccountStatus();
         RefreshNodeButtonState();
 #endif
         if (!pageInitialized)

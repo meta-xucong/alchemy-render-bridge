@@ -144,6 +144,8 @@
 [data-renderbridge] .rb-badge[data-tone="ready"] { background: #dcefe8; color: var(--green); }
 [data-renderbridge] .rb-badge[data-tone="warning"] { background: #f8ebcf; color: var(--amber); }
 [data-renderbridge] .rb-badge[data-tone="active"] { background: #dbeafe; color: var(--blue); }
+[data-renderbridge][data-rb-codex-blocked] .rb-node-status > .rb-badge,
+[data-renderbridge][data-rb-codex-blocked] #provider-worker { display: none; }
 [data-renderbridge] #current { margin-top: 9px; font-size: 17px; line-height: 1.42; font-weight: 650; overflow-wrap: anywhere; }
 [data-renderbridge] .rb-node-details { margin-top: 7px; color: var(--muted); font-size: 13px; }
 [data-renderbridge] .rb-node-details summary { width: max-content; max-width: 100%; cursor: pointer; }
