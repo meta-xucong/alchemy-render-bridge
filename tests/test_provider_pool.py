@@ -4,6 +4,7 @@ import base64
 from contextlib import AsyncExitStack
 from datetime import datetime, timedelta, timezone
 import importlib.util
+from io import BytesIO
 import json
 import os
 import sys
@@ -13,6 +14,7 @@ from types import ModuleType, SimpleNamespace
 from fastapi import FastAPI
 import httpx
 import pytest
+from PIL import Image
 
 from render_bridge.account_binding import AlchemyNodeAccountStatusClient
 from render_bridge.domain import BridgeStore, DomainError
@@ -22,6 +24,7 @@ from render_bridge.agent.pool_client import PoolNodeHTTPClient
 from render_bridge.provider_binding_desktop import BindingUnavailable, DesktopProviderBinding
 from render_bridge.provider_pool import AUTO_BINDING_TTL, PROFILE, PROVIDER_BINDING, PROVIDER_SCOPE, ProviderPoolStore, SponsoredNode
 from render_bridge.provider_pool_api import create_provider_pool_app
+from render_bridge.provider_images_api import ImagesAPI
 from render_bridge.shared_pool import SharedNodeIdentity
 
 
@@ -80,7 +83,6 @@ def local_client(app, base_url="http://127.0.0.1"):
 @pytest.mark.parametrize(("options", "status", "code"), [
     ({"quality": "high", "output_format": "png"}, 503, "bridge_busy_before_admission"),
     ({"size": "1024x1536"}, 503, "bridge_busy_before_admission"),
-    ({"output_format": "jpeg"}, 503, "bridge_busy_before_admission"),
     ({"quality": "invalid", "output_format": "png"}, 400, "unsupported_image_request"),
     ({"size": "invalid"}, 400, "unsupported_image_request"),
     ({"output_format": []}, 422, "invalid_request"),
@@ -131,6 +133,200 @@ async def heartbeat(client, node, revision, state="available"):
     reply.raise_for_status()
     reply = await client.get(NODE + "/tasks/next", headers=auth(node))
     reply.raise_for_status()
+
+
+def test_provider_executes_explicit_options_and_offline_failover_internally(tmp_path):
+    async def scenario():
+        calls = []
+
+        async def image_api(operation, body, files):
+            calls.append((operation, body, files))
+            if len(calls) == 1:
+                assert operation == "generations"
+                assert body["quality"] == "high" and body["output_format"] == "png"
+            if operation == "edits":
+                assert files[0][1][2] == "image/png"
+            size = (1024, 1536) if operation == "edits" else (32, 32)
+            out = BytesIO()
+            Image.new("RGB", size).save(out, format="PNG")
+            return 200, {"created": 1, "data": [{"b64_json": base64.b64encode(out.getvalue()).decode("ascii")}]}
+
+        async def no_sponsor(_):
+            return None
+
+        pool = ProviderPoolStore(tmp_path / "pool.sqlite3", tmp_path / "objects")
+        try:
+            app = create_provider_pool_app(
+                pool, provider_token=PROVIDER, control_token=CONTROL, reward_read_token=REWARD_READ,
+                resolve_sponsor=no_sponsor, resolve_claim_owner=None, account_binding_loader=None,
+                image_api=image_api)
+            async with local_client(app) as client:
+                url = "/v1/images/generations"
+                headers = {**auth(PROVIDER), "Idempotency-Key": "v2-structured-template"}
+                body = {**IMAGE, "quality": "high", "output_format": "png"}
+                original = await client.post(url, headers=headers, json=body)
+                assert original.status_code == 200
+                assert original.json()["output_format"] == "png"
+                assert (await client.post(url, headers=headers, json=body)).json() == original.json()
+                assert (await client.post(url, headers=headers, json={**body, "quality": "low"})).status_code == 409
+                assert len(calls) == 1
+                offline = await client.post(url, headers=auth(PROVIDER), json=IMAGE)
+                assert offline.status_code == 200
+                png = fixture_png(32, 32)
+                edited = await client.post("/v1/images/edits", headers=auth(PROVIDER),
+                    data={**IMAGE, "size": "1024x1536"},
+                    files=[("image[]", ("reference.png", png, "image/png"))])
+                assert edited.status_code == 200
+                assert edited.json()["size"] == "1024x1536"
+                assert [entry[0] for entry in calls] == ["generations", "generations", "edits"]
+                wrong = await client.post("/v1/images/edits", headers=auth(PROVIDER),
+                    data={**IMAGE, "size": "1536x1024"},
+                    files=[("image[]", ("reference.png", png, "image/png"))])
+                assert wrong.status_code == 409
+                assert wrong.json()["error"]["code"] == "image_output_mismatch"
+                with pool._read_transaction() as con:
+                    assert con.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+        finally:
+            pool.close()
+
+    asyncio.run(scenario())
+
+
+def test_independent_images_api_uses_standard_routes_headers_and_preserves_edit_parts():
+    async def scenario():
+        seen = []
+
+        async def upstream(req):
+            seen.append(req)
+            assert req.headers["authorization"] == "Bearer independent-api-credential"
+            raw = await req.aread()
+            if req.url.path.endswith("/generations"):
+                assert json.loads(raw) == {**IMAGE, "quality": "high", "output_format": "png"}
+            else:
+                assert req.headers["content-type"].startswith("multipart/form-data;")
+                assert raw.index(b'filename="first.png"') < raw.index(b'filename="second.png"')
+                assert b'filename="mask.png"' in raw and b"mask bytes" in raw
+                assert b'name="size"\r\n\r\n1024x1536' in raw
+            return httpx.Response(200, json={"data": []})
+
+        api = ImagesAPI("https://images.example/v1", "independent-api-credential", 5,
+                        transport=httpx.MockTransport(upstream))
+        try:
+            await api("generations", {**IMAGE, "quality": "high", "output_format": "png",
+                                      "response_format": "b64_json"}, ())
+            await api("edits", {**IMAGE, "size": "1024x1536"}, [
+                ("image[]", ("first.png", b"first bytes", "image/png")),
+                ("image[]", ("second.png", b"second bytes", "image/png")),
+                ("mask", ("mask.png", b"mask bytes", "image/png")),
+            ])
+            assert [req.url.path for req in seen] == ["/v1/images/generations", "/v1/images/edits"]
+        finally:
+            await api.close()
+
+    asyncio.run(scenario())
+
+
+def test_internal_api_switch_requires_withdrawal_and_respects_started_tasks(tmp_path):
+    async def scenario():
+        calls = []
+
+        async def image_api(operation, body, files):
+            calls.append(operation)
+            return 200, {"created": 1, "data": [
+                {"b64_json": base64.b64encode(fixture_png()).decode("ascii")}]}
+
+        pool = ProviderPoolStore(tmp_path / "pool.sqlite3", tmp_path / "objects",
+                                 confirmation_seconds=0.2, edit_node="pinned-edit-node")
+        try:
+            sponsor = SponsoredNode(SharedNodeIdentity("alchemy", "parent", "executor"), 41)
+            invitation = pool.issue_node_invite(sponsor)["invite_code"]
+            token = pool.pair(invitation, "generation-node", "worker", sponsor)["node_token"]
+            pool.enable_bound_node(pool.shared_node_from_token(token), sponsor, 41)
+
+            async def sponsor_for(_):
+                return sponsor
+
+            app = create_provider_pool_app(
+                pool, provider_token=PROVIDER, control_token=CONTROL, reward_read_token=REWARD_READ,
+                resolve_sponsor=sponsor_for, resolve_claim_owner=None, account_binding_loader=None,
+                image_api=image_api, completion_timeout=1)
+            async with local_client(app) as client:
+                gateway = FixtureGateway(client)
+                await heartbeat(client, token, 1)
+                edit = await client.post("/v1/images/edits", headers=auth(PROVIDER), data=IMAGE,
+                    files=[("image[]", ("reference.png", fixture_png(), "image/png"))])
+                assert edit.status_code == 200
+                with pool._read_transaction() as con:
+                    assert con.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+                    assert con.execute("SELECT COUNT(*) FROM inputs").fetchone()[0] == 0
+
+                _, following = await gateway.request("withdrew-before-start")
+                assert following.status_code == 200
+                task = pool.get_task_by_origin(PROVIDER_SCOPE, "provider-withdrew-before-start")
+                assert pool.withdraw_reservation(task)["status"] == "withdrawn_before_start"
+                await heartbeat(client, token, 2)
+                assert (await gateway.request("withdrew-before-start"))[1].json() == following.json()
+
+                local = asyncio.create_task(gateway.request("encode-local-jpeg", {**IMAGE, "output_format": "jpeg"}))
+                offer = await wait_for_offer(client, token, local)
+                execution = await start(client, token, offer)
+                png = fixture_png()
+                await deliver(client, token, offer, execution, png)
+                _, converted = await local
+                assert converted.status_code == 200 and converted.json()["output_format"] == "jpeg"
+                with Image.open(BytesIO(base64.b64decode(converted.json()["data"][0]["b64_json"]))) as jpeg:
+                    assert jpeg.format == "JPEG" and jpeg.size == (32, 32)
+                task = pool.get_task_by_origin(PROVIDER_SCOPE, "provider-encode-local-jpeg")
+                receipt = pool.get_receipt(PROVIDER_SCOPE, task["receipt_id"])
+                assert pool.get_artifact_content(PROVIDER_SCOPE, receipt["artifact_id"]) == (png, "image/png")
+
+                await heartbeat(client, token, 3)
+                pending = asyncio.create_task(gateway.request("started-node"))
+                offer = await wait_for_offer(client, token, pending)
+                await start(client, token, offer)
+                channel, response = await pending
+                assert channel == "renderbridge" and response.status_code == 409
+                assert response.json()["error"]["code"] == "image_task_unknown"
+                assert calls == ["edits", "generations"]
+        finally:
+            pool.close()
+
+    asyncio.run(scenario())
+
+
+def test_independent_api_timeout_and_concurrent_replay_do_not_submit_twice(tmp_path):
+    async def scenario():
+        started = asyncio.Event()
+        calls = 0
+
+        async def image_api(operation, body, files):
+            nonlocal calls
+            calls += 1
+            started.set()
+            await asyncio.Future()
+
+        db, objects = tmp_path / "pool.sqlite3", tmp_path / "objects"
+        options = dict(provider_token=PROVIDER, control_token=CONTROL, reward_read_token=REWARD_READ,
+                       resolve_sponsor=None, resolve_claim_owner=None, account_binding_loader=None,
+                       image_api=image_api, completion_timeout=0.4)
+        for restart in (False, True):
+            pool = ProviderPoolStore(db, objects)
+            try:
+                async with local_client(create_provider_pool_app(pool, **options)) as client:
+                    gateway = FixtureGateway(client)
+                    if not restart:
+                        pending = asyncio.create_task(gateway.request("unknown-api"))
+                        await asyncio.wait_for(started.wait(), timeout=2)
+                    _, replay = await gateway.request("unknown-api")
+                    assert replay.status_code == 409
+                    if not restart:
+                        _, original = await pending
+                        assert original.status_code == 409
+                    assert calls == 1
+            finally:
+                pool.close()
+
+    asyncio.run(scenario())
 
 
 async def start(bridge, node, offer):
@@ -420,7 +616,8 @@ def test_isolated_404token_two_nodes_two_aiself_accounts(tmp_path, alchemy_route
         assert (await gateway.request("while-capacity-used"))[0] == "backup"
         channel, timed_out = await pending
         assert channel == "renderbridge" and timed_out.status_code == 409
-        assert timed_out.json()["error"] == {"code": "image_task_unknown", "message": "image_task_unknown", "retryable": False}
+        assert timed_out.json()["error"]["code"] == "image_task_unknown"
+        assert timed_out.json()["error"]["retryable"] is False
         again = await bridge.post(execution[0] + "/start", headers=auth(node_a), json={"claim_id": execution[1]})
         assert again.json()["may_execute"] is False
         before_result = await gateway.request("accepted-retry")
@@ -565,9 +762,7 @@ def test_uploaded_edit_uses_existing_reference_and_delivery_contract(tmp_path, t
                     kwargs = {"json": {**IMAGE, "images": [
                         {"image_url": "data:image/png;base64," + base64.b64encode(src).decode()}]}}
                 else:
-                    data = {**IMAGE, "n": "1", "quality": "high", "output_format": "png"}
-                    if transport == "sdk-multipart":
-                        data["size"] = "1024x1536"
+                    data = {**IMAGE, "n": "1", "quality": "auto", "output_format": "png"}
                     field = "image[]" if transport == "sdk-multipart" else "image"
                     kwargs = {"data": data, "files": [(field, ("reference.png", b, "image/png")) for b in images]}
                 result = asyncio.create_task(client.post(endpoint, headers=headers, **kwargs))
@@ -582,10 +777,9 @@ def test_uploaded_edit_uses_existing_reference_and_delivery_contract(tmp_path, t
                     with pool._read_transaction() as con:
                         row = con.execute("SELECT file_name,payload FROM inputs WHERE id=?", (ref["input_ref"],)).fetchone()
                         assert pool._read_bytes(row["file_name"], json.loads(row["payload"])) == expected
-                if transport == "sdk-multipart":
-                    assert "2:3" in frozen["prompt"]
+                assert frozen["prompt"] == IMAGE["prompt"]
                 if transport != "json":
-                    assert frozen["parameters"]["image_options"]["quality"] == "high"
+                    assert frozen["parameters"]["image_options"]["quality"] == "auto"
                 execution = await start(client, token, offer)
                 await deliver(client, token, offer, execution, src)
                 response = await result

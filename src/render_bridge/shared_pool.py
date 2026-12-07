@@ -525,6 +525,9 @@ class SharedPoolMixin:
         return self._shared_free_nodes_for_pools(
             con, (membership["pool_id"] for membership in memberships), profile_id, now)
 
+    def _shared_pool_can_admit_task(self, con, scope, payload, now):
+        return self._shared_pool_has_healthy_node(con, scope, payload["execution_profile_id"], now)
+
     def _eligible_task_slots(self, task, slots):
         return slots
 

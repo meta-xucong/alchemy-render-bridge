@@ -46,7 +46,7 @@
 ### 自动登记到一个服务端池
 
 管理员在可信的 HTTPS 入口下运行同一个 Provider 服务，可以使用独立域名或同一域名下的 `/renderbridge-pool`。
-404token/Sub2API 的唯一 Provider 指向该池的图片接口。服务端运行命令：
+在 Sub2API 添加普通 OpenAI API Key 账号，将 Base URL 指向该池的 `/v1`，API Key 使用服务的 `RENDERBRIDGE_PROVIDER_API_TOKEN`，模型填 `gpt-image-2`。例如部署在 `/renderbridge-pool` 时填 `https://your-provider.example/renderbridge-pool/v1`。该入口提供 `GET /v1/models`、`POST /v1/images/generations` 和 `POST /v1/images/edits`。服务端运行命令：
 
     uvicorn render_bridge.provider_pool_api:configured_app --factory --host 127.0.0.1 --port 8787
 
@@ -55,6 +55,12 @@
 `RENDERBRIDGE_PROVIDER_AUTO_BINDING=1`。仅自动登记的服务直接通过官方 Alchemy Bridge 核验节点与账号归属。
 如果需要兼容原来的手工绑定，配置 `ALCHEMY_STATUS_SECRET`，并使它与 Alchemy 归属查询接口约定的签名密钥匹配。
 `RENDERBRIDGE_PROVIDER_CONFIRMATION_SECONDS` 控制首次任务交接的窗口，默认 1.5 秒，最大 2 秒。r3 自动登记节点取到任务后，获得一次 30 秒的预检和开工窗口，真正开始执行仍需开工许可。`RENDERBRIDGE_PROVIDER_COMPLETION_TIMEOUT` 控制图片接口等待总时长，默认 180 秒，最大 600 秒。
+
+启用服务内 API 切换时，同时配置 `RENDERBRIDGE_PROVIDER_IMAGES_API_BASE_URL` 和 `RENDERBRIDGE_PROVIDER_IMAGES_API_KEY`。使用独立的 HTTPS Images API 地址，Base URL 以 `/v1` 结尾。该账号须能用同一模型提供文生图和编辑，并原生支持所需质量及尺寸。须将此地址配置为独立上游，避免经由指向本池的 Sub2API 分组回流。常规单张请求优先使用可执行该请求的节点。显式质量档位、精确像素尺寸、遮罩或节点容量不足时由独立 API 执行，保留原有图片参数、参考图顺序和字节。节点路线支持 PNG、JPEG、WebP 交付，保留节点原图。当前入口支持同步 Images 请求。
+
+使用服务内切换时，在对应 Sub2API 图片分组为该模型只配置该账号，关闭账号池重试，并让外层 HTTP 超时覆盖服务等待窗口。没有可用节点或确认预留已撤销时可以切换。节点已开工、独立 API 响应超时等状态不明的情况返回 HTTP 409。直接调用可传稳定的 `Idempotency-Key`；同键、同参数的独立 API 请求可重放缓存结果，缓存最多保留 24 小时并受总字节数限制。缓存淘汰后仍保留执行记录以防重。经过网关时，同键重放取决于网关是否转发该请求头。
+
+上线验收使用原版 Sub2API 和单一 RenderBridge 上游。依次验证 `quality=high, output_format=png` 文生图、带参考图的精确尺寸编辑、无合格节点时自动切换，以及发出开工许可后断连只产生一次执行。核对实际图片格式和像素尺寸，并确认两种 API 切换场景没有向节点发出开工许可。
 
 安装包构建时可通过 `-ProviderPoolOrigin 'https://404token.xyz/renderbridge-pool'` 写入经过确认的服务地址。
 已有包可运行：

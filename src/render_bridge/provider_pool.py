@@ -14,6 +14,8 @@ PROVIDER_BINDING = "404token-dedicated"
 PROFILE = "codex-image"
 AUTO_BINDING_TTL = 60
 PREPARATION_SECONDS = 30
+API_REPLAY_BYTES = 64 * 1024 * 1024
+API_REPLAY_SECONDS = 24 * 60 * 60
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS provider_pool_sponsors (
     reference TEXT PRIMARY KEY, owner INTEGER NOT NULL, pool TEXT NOT NULL,
@@ -34,6 +36,10 @@ CREATE TABLE IF NOT EXISTS provider_pool_admissions (
     task_id TEXT PRIMARY KEY REFERENCES tasks(id), expires REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS provider_pool_handoffs (
     task_id TEXT PRIMARY KEY REFERENCES tasks(id), assignment_id TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS provider_pool_api_requests (
+    origin TEXT PRIMARY KEY, digest TEXT NOT NULL, completed REAL, status INTEGER, body BLOB);
+CREATE INDEX IF NOT EXISTS provider_pool_api_replay_order
+    ON provider_pool_api_requests(completed,origin) WHERE body IS NOT NULL;
 CREATE TABLE IF NOT EXISTS provider_pool_qualified_receipts (
     receipt_id TEXT PRIMARY KEY REFERENCES receipts(id), proof_id TEXT NOT NULL UNIQUE,
     node TEXT NOT NULL, executor TEXT NOT NULL, images INTEGER NOT NULL);
@@ -323,10 +329,67 @@ class ProviderPoolStore(BridgeStore):
         # transaction, before a reservation can become visible to a node.
         return bool(self._shared_free_nodes(con, *self._scope(scope), profile_id, now))
 
+    def _shared_pool_can_admit_task(self, con, scope, payload, now):
+        if con.execute("SELECT 1 FROM provider_pool_api_requests WHERE origin=?",
+                       (payload["origin_key"],)).fetchone():
+            _fail("provider_api_request_owned", 409)
+        slots = self._shared_free_nodes(con, *self._scope(scope), payload["execution_profile_id"], now)
+        return bool(self._provider_slots(slots, bool(payload["references"])))
+
+    def _provider_slots(self, slots, has_references):
+        return [slot for slot in slots if slot[1] == self.edit_node] if has_references else slots
+
     def _eligible_task_slots(self, task, slots):
-        if json.loads(task["payload"])["references"]:
-            return [slot for slot in slots if slot[1] == self.edit_node]
-        return slots
+        return self._provider_slots(slots, bool(json.loads(task["payload"])["references"]))
+
+    def can_stage_edit(self, origin):
+        """Avoid storing references when an edit will go directly to the API."""
+        scope = self._scope(PROVIDER_SCOPE)
+        with self._read_transaction() as con:
+            if con.execute("SELECT 1 FROM tasks WHERE source=? AND workspace=? AND origin_key=?",
+                           (*scope, origin)).fetchone():
+                return True
+            slots = self._shared_free_nodes(con, *scope, PROFILE, self.clock())
+            return bool(self._provider_slots(slots, True))
+
+    def api_execution(self, origin, digest, *, claim=False, withdrawn_task_id=None):
+        """Fence the paid API call with the same transaction as node admission."""
+        with (self._transaction() if claim else self._read_transaction()) as con:
+            row = con.execute("SELECT * FROM provider_pool_api_requests WHERE origin=?", (origin,)).fetchone()
+            if row:
+                if row["digest"] != digest:
+                    _fail("idempotency_conflict", 409)
+                body = (row["body"] if row["completed"] is not None
+                        and row["completed"] > self.clock() - API_REPLAY_SECONDS else None)
+                return row["status"], body
+            if claim:
+                task = con.execute("SELECT id FROM tasks WHERE source=? AND workspace=? AND origin_key=?",
+                                   (*self._scope(PROVIDER_SCOPE), origin)).fetchone()
+                if task and (task["id"] != withdrawn_task_id or not con.execute(
+                        "SELECT 1 FROM withdrawals WHERE task_id=? AND withdrawal_key=?",
+                        (task["id"], "admission-" + task["id"])).fetchone()):
+                    _fail("image_task_unknown", 409)
+                con.execute("INSERT INTO provider_pool_api_requests(origin,digest) VALUES(?,?)", (origin, digest))
+        return None
+
+    def finish_api_execution(self, origin, status, body):
+        # Keep the ownership fence after a cached body expires or is evicted.
+        body = body if len(body) <= API_REPLAY_BYTES else None
+        with self._transaction() as con:
+            now = self.clock()
+            con.execute("UPDATE provider_pool_api_requests SET body=NULL WHERE completed<=? AND body IS NOT NULL",
+                        (now - API_REPLAY_SECONDS,))
+            retained = con.execute("SELECT COALESCE(SUM(length(body)),0) FROM provider_pool_api_requests"
+                                   " WHERE body IS NOT NULL").fetchone()[0]
+            if body is not None and retained + len(body) > API_REPLAY_BYTES:
+                for row in con.execute("SELECT origin,length(body) AS size FROM provider_pool_api_requests "
+                                       "WHERE body IS NOT NULL ORDER BY completed,origin").fetchall():
+                    con.execute("UPDATE provider_pool_api_requests SET body=NULL WHERE origin=?", (row["origin"],))
+                    retained -= row["size"]
+                    if retained + len(body) <= API_REPLAY_BYTES:
+                        break
+            con.execute("UPDATE provider_pool_api_requests SET completed=?,status=?,body=? WHERE origin=? AND status IS NULL",
+                        (now, status, body, origin))
 
     def _task_digest(self, payload):
         # Deadline belongs to the first accepted submission. Retries compare the
