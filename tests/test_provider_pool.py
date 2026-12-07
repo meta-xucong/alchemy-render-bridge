@@ -77,6 +77,36 @@ def local_client(app, base_url="http://127.0.0.1"):
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=base_url)
 
 
+@pytest.mark.parametrize(("options", "status", "code"), [
+    ({"quality": "high", "output_format": "png"}, 503, "bridge_busy_before_admission"),
+    ({"size": "1024x1536"}, 503, "bridge_busy_before_admission"),
+    ({"output_format": "jpeg"}, 503, "bridge_busy_before_admission"),
+    ({"quality": "invalid", "output_format": "png"}, 400, "unsupported_image_request"),
+    ({"size": "invalid"}, 400, "unsupported_image_request"),
+    ({"output_format": []}, 422, "invalid_request"),
+    ({"unknown_option": True}, 422, "invalid_request"),
+])
+def test_generation_options_only_allow_fallback_for_valid_unsupported_controls(tmp_path, monkeypatch, options, status, code):
+    async def scenario(pool):
+        def unexpected(*args, **kwargs):
+            pytest.fail("Request classification must happen before task admission")
+
+        monkeypatch.setattr(pool, "create_task", unexpected)
+        app = create_provider_pool_app(pool, provider_token=PROVIDER, control_token=CONTROL,
+            reward_read_token=REWARD_READ, resolve_sponsor=unexpected, resolve_claim_owner=unexpected,
+            account_binding_loader=unexpected)
+        async with local_client(app) as client:
+            reply = await client.post("/v1/images/generations", headers=auth(PROVIDER), json={**IMAGE, **options})
+        assert reply.status_code == status
+        assert reply.json()["error"]["code"] == code
+
+    pool = ProviderPoolStore(tmp_path / "pool.sqlite3", tmp_path / "objects")
+    try:
+        asyncio.run(scenario(pool))
+    finally:
+        pool.close()
+
+
 async def wait_for_offer(bridge, node, result, *, ready_poll=False):
     for _ in range(100):
         if ready_poll:

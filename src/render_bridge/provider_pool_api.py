@@ -121,6 +121,7 @@ class ImageRequest(BaseModel):
     size: str = "auto"
     quality: str = "auto"
     response_format: str = "b64_json"
+    output_format: str | None = None
 
 
 class EditReference(BaseModel):
@@ -133,11 +134,7 @@ EDIT_FORM_LIMIT = 65536 + MAX_EDIT_REFERENCES * MAX_INPUT_BYTES
 JPEG_PNG_WEBP = {"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP"}
 
 
-class ImageEditOptions(ImageRequest):
-    output_format: str | None = None
-
-
-class ImageEditRequest(ImageEditOptions):
+class ImageEditRequest(ImageRequest):
     images: list[EditReference] = Field(min_length=1, max_length=MAX_EDIT_REFERENCES)
 
 
@@ -180,7 +177,7 @@ async def _multipart_edit(request):
                 fields[name] = 1 if name == "n" and value == "1" else value
         if not images:
             raise DomainError("invalid_multipart_edit", 422)
-        body = ImageEditOptions.model_validate(fields).model_dump(exclude_unset=True)
+        body = ImageRequest.model_validate(fields).model_dump(exclude_unset=True)
     except ValidationError:
         raise DomainError("invalid_request", 422) from None
     finally:
@@ -503,9 +500,11 @@ def create_provider_pool_app(store, *, provider_token, control_token, reward_rea
         size, quality = body.get("size", "auto"), body.get("quality", "auto")
         output_format = body.get("output_format")
         if (body["model"] != MODEL or body.get("n", 1) != 1 or body.get("response_format", "b64_json") != "b64_json"
-                or not images and (size != "auto" or quality != "auto")
                 or quality not in {"auto", "low", "medium", "high"} or output_format not in {None, "png", "jpeg", "webp"}):
             return response("unsupported_image_request", 400)
+        keys = request.headers.getlist("idempotency-key")
+        if keys and (len(keys) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", keys[0])):
+            return response("invalid_idempotency_key", 400)
         prompt = body["prompt"]
         parameters = {"width": 32, "height": 32, "codex_adapter": "codex_cli_imagegen_v1"}
         if size != "auto":
@@ -516,17 +515,20 @@ def create_provider_pool_app(store, *, provider_token, control_token, reward_rea
             profile = get_profile(PROFILE)
             if max(width, height) > profile.max_dimension or width * height > profile.max_pixels:
                 return response("unsupported_image_request", 400)
+            if not images:
+                return before_admission()
             divisor = gcd(width, height)
             prompt += f"\n\nUse a {width // divisor}:{height // divisor} canvas ({size} requested)."
             if len(prompt) > 16000:
                 return response("invalid_request", 422)
-        if images and (quality != "auto" or output_format is not None):
+        if quality != "auto" or output_format is not None:
+            if not images:
+                # Text-to-image only offers native defaults. A valid explicit
+                # option needs a different provider before this pool creates a task.
+                return before_admission()
             parameters["image_options"] = {"schema_version": "1", "quality": quality}
             if output_format is not None:
                 parameters["image_options"]["output_format"] = output_format
-        keys = request.headers.getlist("idempotency-key")
-        if keys and (len(keys) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", keys[0])):
-            return response("invalid_idempotency_key", 400)
         origin = "provider-" + (keys[0] if keys else uuid4().hex)
         references = await asyncio.to_thread(store_edit_references, store, origin, images) if images else []
         task_payload = {
