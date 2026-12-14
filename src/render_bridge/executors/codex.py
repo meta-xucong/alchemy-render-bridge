@@ -27,7 +27,9 @@ from render_bridge.image_options import (
     validate_image_request, uses_codex_adapter,
 )
 from .base import AttemptFiles, ExecutionRequest, ExecutionResult, MAX_ARTIFACT_BYTES, inspect_image
-from .codex_argument_rejection import REASON as IMAGE_ARGUMENT_REJECTION, read_argument_rejection
+from .codex_argument_rejection import (
+    REASON as IMAGE_ARGUMENT_REJECTION, ROUTING_FAILURE, read_argument_rejection, routing_failure_digest,
+)
 from .codex_timing import SessionTiming
 
 SUPPORTED_CLI_VERSIONS = frozenset({'codex-cli 0.157.1', 'codex-cli 0.163.0'})
@@ -532,7 +534,7 @@ class CodexExecutor:
             **({'cli_version': cli_version} if cli_version in SUPPORTED_CLI_VERSIONS else {})})
 
     def _terminal_failure(self, request, files, thread_id, turn_id, events, cli_version=None):
-        # Only known pre-generation account failures with a complete bound turn
+        # Only proven pre-generation failures with a complete bound turn
         # and no image tool activity establish physical completion. A transport
         # error, missing items, or partial image activity remains unknown.
         matched = [event.get('params', {}).get('turn', {}) for event in events
@@ -558,6 +560,14 @@ class CodexExecutor:
                     'terminal_failure': {'schema_version': '1', 'thread_id': thread_id,
                         'turn_id': turn_id, 'reason_code': IMAGE_ARGUMENT_REJECTION,
                         'completion_sha256': digest}})
+        if (turn.get('status') == 'failed' and not self._has_codex_thread_output(thread_id)
+                and not self._has_unexpected_attempt_output(files)):
+            digest = routing_failure_digest(self._codex_home(), files.path, thread_id, turn_id,
+                                            events, _image_activity_markers)
+            if digest is not None:
+                return ExecutionResult('terminal_failure', ROUTING_FAILURE, details={
+                    'terminal_failure': {'schema_version': '1', 'thread_id': thread_id,
+                        'turn_id': turn_id, 'reason_code': ROUTING_FAILURE, 'completion_sha256': digest}})
         error = turn.get('error')
         items = turn.get('items')
         if (turn.get('status') != 'failed' or not isinstance(error, dict)

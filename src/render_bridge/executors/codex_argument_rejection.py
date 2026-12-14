@@ -64,8 +64,8 @@ def _rejected_image_call(call: dict, response: dict) -> bool:
     return signature in _NATIVE_SIGNATURES and rejected["field"] in keys - signature
 
 
-def read_argument_rejection(home: Path, attempt: Path, thread: str, turn: str, image_activity) -> str | None:
-    """Return the evidence digest only for the same completed, rejected attempt."""
+def _bound_rollout(home: Path, attempt: Path, thread: str, turn: str, image_activity):
+    """Read a single bounded lifecycle for this exact executor workspace."""
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", thread) or not (attempt / "started").is_file():
         return None
     try:
@@ -113,13 +113,77 @@ def read_argument_rejection(home: Path, attempt: Path, thread: str, turn: str, i
         if (len(started) != 1 or len(contexts) != 1 or ended != [len(rows) - 1]
                 or rows[-1]["payload"].get("type") != "task_complete" or rows[-1]["payload"].get("turn_id") != turn):
             return None
+        if not started[0] < contexts[0] < ended[0]:
+            return None
+        return raw, rows, started[0], contexts[0], ended[0]
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError, RuntimeError):
+        return None
+
+
+ROUTING_FAILURE = "codex_workspace_routing_failed"
+
+
+def routing_failure_digest(home, attempt, thread, turn, events, image_activity):
+    """Prove failure before the first tool. A timeout or an empty items view alone is inconclusive."""
+    if len(events) != 1 or image_activity(events):
+        return None
+    failed = events[0]["params"]["turn"]
+    error = failed.get("error")
+    if (not isinstance(error, dict) or error.get("codexErrorInfo") != "other"
+            or error.get("message") != "workspace routing discovery timed out"
+            or failed.get("status") != "failed" or failed.get("items") != []
+            or failed.get("rootTurnId") != turn or not turn):
+        return None
+    proof = _bound_rollout(home, attempt, thread, turn, image_activity)
+    if proof is None:
+        return None
+    raw, rows, start, context, end = proof
+    final = rows[end]["payload"]
+    terminal = final.get("error")
+    if (not isinstance(terminal, dict) or terminal.get("message") != error["message"]
+            or terminal.get("codex_error_info") != "other" or final.get("last_agent_message") is not None
+            or type(failed.get("startedAt")) is not int or type(failed.get("completedAt")) is not int
+            or failed["startedAt"] > failed["completedAt"]
+            or rows[start]["payload"].get("started_at") != failed["startedAt"]
+            or final.get("started_at") != failed["startedAt"] or final.get("completed_at") != failed["completedAt"]):
+        return None
+    # Only input/setup events are safe. Reject assistant output, unknown records,
+    # extension events and any tool call, even a call without a result.
+    for i, row in enumerate(rows):
+        payload = row["payload"]
+        if payload.get("root_turn_id", turn) != turn:
+            return None
+        if i in (0, start, context, end):
+            continue
+        kind, typ = row.get("type"), payload.get("type")
+        if kind == "world_state" and typ is None:
+            continue
+        if kind == "response_item" and typ == "message" and payload.get("role") in ("developer", "user", "system"):
+            continue
+        if kind == "event_msg":
+            if typ == "thread_settings_applied":
+                continue
+            item = payload.get("item")
+            if typ == "item_completed" and isinstance(item, dict) and item.get("type") == "UserMessage":
+                continue
+        return None
+    return hashlib.sha256(raw).hexdigest()
+
+
+def read_argument_rejection(home: Path, attempt: Path, thread: str, turn: str, image_activity) -> str | None:
+    """Return the evidence digest only for the same completed, rejected attempt."""
+    proof = _bound_rollout(home, attempt, thread, turn, image_activity)
+    if proof is None:
+        return None
+    raw, rows, start, context, end = proof
+    try:
         tool_records = [(i, row["payload"]) for i, row in enumerate(rows)
                         if row.get("type") == "response_item"
                         and str(row["payload"].get("type", "")).endswith(("_call", "_call_output"))]
         if len(tool_records) != 2:
             return None
         (call_at, call), (reply_at, reply) = tool_records
-        if (not started[0] < contexts[0] < call_at < reply_at < ended[0]
+        if (not start < context < call_at < reply_at < end
                 or call.get("type") != "custom_tool_call" or reply.get("type") != "custom_tool_call_output"
                 or not _rejected_image_call(call, reply)):
             return None

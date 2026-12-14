@@ -933,7 +933,10 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
         if terminal_failure:
             evidence = json.loads(terminal_failure["payload"]).get("evidence", {})
             code = evidence.get("reason_code")
-            if code in {"codex_turn_timed_out", "codex_image_tool_arguments_rejected"}:
+            if code == "codex_workspace_routing_failed" and state == "failed" and not row["cancel_requested"]:
+                # Only the bound terminal-failure receipt may assert no dispatch.
+                detail = {"code": code, "message": "Workspace routing failed before any image tool ran."}
+            elif code in {"codex_turn_timed_out", "codex_image_tool_arguments_rejected"}:
                 detail = {"code": code, "message": ATTENTION_MESSAGES[code]}
         cancel_pending_started = (state == "cancel_requested" and row["cancel_requested"]
                                   and attempt and attempt["start_grant_id"]
