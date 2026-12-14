@@ -2049,8 +2049,8 @@ index 604b7d5..c60d592 100644
          receipt = con.execute("SELECT * FROM receipts WHERE task_id=?", (row["id"],)).fetchone()
          ack = None
          if receipt:
-@@ -936,8 +969,7 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
-             if code in {"codex_turn_timed_out", "codex_image_tool_arguments_rejected"}:
+@@ -939,8 +972,7 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
+             elif code in {"codex_turn_timed_out", "codex_image_tool_arguments_rejected"}:
                  detail = {"code": code, "message": ATTENTION_MESSAGES[code]}
          cancel_pending_started = (state == "cancel_requested" and row["cancel_requested"]
 -                                  and attempt and attempt["start_grant_id"]
