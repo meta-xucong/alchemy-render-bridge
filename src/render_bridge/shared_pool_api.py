@@ -39,7 +39,7 @@ class PoolCreate(StrictRequest):
 class InviteCreate(StrictRequest):
     kind: Literal["workspace", "node"]
     ttl_seconds: Annotated[int, Field(strict=True, ge=60, le=86400)] = 3600
-    profiles: list[Literal["fake-image", "codex-image", "midjourney-manual"]] | None = None
+    profiles: list[Literal["fake-image", "codex-image", "midjourney-manual", "alchemy-exact-image"]] | None = None
     provider_ref: Annotated[StrictStr, Field(min_length=1, max_length=64,
         pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")] | None = None
 
@@ -65,7 +65,7 @@ class WorkspaceInviteAccept(InviteCodeRequest):
 class NodeEnrollRequest(InviteCodeRequest):
     node_id: _KEY
     executor_instance: _KEY
-    profiles: Annotated[list[Literal["fake-image", "codex-image", "midjourney-manual"]], Field(min_length=1, max_length=3)]
+    profiles: Annotated[list[Literal["fake-image", "codex-image", "midjourney-manual", "alchemy-exact-image"]], Field(min_length=1, max_length=4)]
     accept_shared_data: StrictBool
 
 
@@ -132,7 +132,7 @@ def install_shared_pool_routes(app, store, control_token, call_store, *, max_jso
         """Return a deliberately small, unauthenticated fleet-status projection."""
         source_nodes = await call_store(store.list_shared_nodes)
         public_nodes = []
-        allowed_profiles = {"fake-image", "codex-image", "midjourney-manual"}
+        allowed_profiles = {"fake-image", "codex-image", "midjourney-manual", "alchemy-exact-image"}
         for item in source_nodes if source_nodes is not None else ():
             if not isinstance(item, dict) or item.get("state") not in {"active", "draining"}:
                 continue

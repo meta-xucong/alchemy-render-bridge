@@ -3,6 +3,7 @@ from pathlib import Path
 
 from render_bridge.executors.codex import CodexExecutor
 from render_bridge.executors.fake import FakeExecutor
+from render_bridge.executors.exact_image import ExactImageExecutor
 from render_bridge.executors.manual import MidjourneyManualExecutor
 from render_bridge.profiles import get_profile
 from .config import AgentConfig
@@ -30,6 +31,8 @@ class ExecutorRegistry:
                 executors[name] = FakeExecutor(root)
             elif name == 'codex-image':
                 executors[name] = CodexExecutor(root, config.codex)
+            elif name == 'alchemy-exact-image':
+                executors[name] = ExactImageExecutor.from_environment(root)
             elif name == 'midjourney-manual':
                 executors[name] = MidjourneyManualExecutor(root)
         return cls(executors, health_reporting_enabled=config.health_reporting_enabled,

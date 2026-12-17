@@ -84,7 +84,7 @@ class AttemptFiles:
     def __init__(self, root: Path, request: ExecutionRequest, executor: str):
         self.request = request
         self.digest = request.digest
-        self.profile_id = 'codex-image' if executor == 'codex-cli' else None
+        self.profile_id = {'codex-cli': 'codex-image', 'alchemy-exact-image': 'alchemy-exact-image'}.get(executor)
         self.path = Path(root) / request.task_id / request.attempt_id
         self.path.mkdir(parents=True, exist_ok=True)
         binding = {'request_sha256': self.digest, 'executor': executor}

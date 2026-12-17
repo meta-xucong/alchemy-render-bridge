@@ -54,7 +54,7 @@ def _load_enrollment(state_dir: Path):
     if path.is_symlink() or not path.is_file():
         raise ValueError("Shared node enrollment is missing")
     value = json.loads(path.read_text(encoding="utf-8"))
-    allowed = {"fake-image", "codex-image", "midjourney-manual"}
+    allowed = {"fake-image", "codex-image", "midjourney-manual", "alchemy-exact-image"}
     profiles = value.get("profiles") if isinstance(value, dict) else None
     if (not isinstance(value, dict) or not isinstance(value.get("node_token"), str)
             or not value["node_token"] or not isinstance(value.get("url"), str)
@@ -129,7 +129,7 @@ def _load_bootstrap(path: Path):
     if not isinstance(code, str) or not 16 <= len(code) <= 256 or any(ord(c) < 33 for c in code):
         raise ValueError("One-click package invitation is invalid")
     profiles = value["profiles"]
-    allowed = {"fake-image", "codex-image", "midjourney-manual"}
+    allowed = {"fake-image", "codex-image", "midjourney-manual", "alchemy-exact-image"}
     if (not isinstance(profiles, list) or not 1 <= len(profiles) <= 3
             or any(not isinstance(item, str) for item in profiles)
             or len(set(profiles)) != len(profiles) or not set(profiles) <= allowed):
@@ -141,7 +141,7 @@ def _load_bootstrap(path: Path):
 def enroll(url, state_dir, node_id, executor_instance, profiles, *, bootstrap_file=None):
     if not _KEY.fullmatch(node_id) or not _KEY.fullmatch(executor_instance):
         raise ValueError("Node and executor IDs must use letters, digits, '_' or '-'")
-    allowed = {"fake-image", "codex-image", "midjourney-manual"}
+    allowed = {"fake-image", "codex-image", "midjourney-manual", "alchemy-exact-image"}
     bootstrap_path = Path(bootstrap_file) if bootstrap_file is not None else None
     if bootstrap_path is not None:
         bootstrap = _load_bootstrap(bootstrap_path)
@@ -238,7 +238,10 @@ def preflight(config_path, state_dir, profiles):
             raise ValueError("Local executor is unavailable for profile: " + profile)
         check = getattr(executor, "preflight", None)
         if callable(check):
-            result = check(request)
+            candidate = (ExecutionRequest(request.task_id, request.attempt_id, request.prompt,
+                                          {'width': 864, 'height': 1536})
+                         if profile == 'alchemy-exact-image' else request)
+            result = check(candidate)
             if result is not None:
                 raise ValueError("Local " + profile + " preflight blocked (" + result.code + ")")
     print(json.dumps({"status": "ready", "profiles": selected}, ensure_ascii=False))

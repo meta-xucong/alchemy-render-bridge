@@ -56,6 +56,14 @@ def validate_image_options(parameters: dict, profile_id: str | None = None) -> d
 def validate_image_request(parameters: dict, references, profile_id: str) -> dict | None:
     options = validate_image_options(parameters, profile_id)
     profile = get_profile(profile_id)
+    if profile_id == 'alchemy-exact-image':
+        if (parameters.get('width'), parameters.get('height')) != (864, 1536):
+            raise ValueError('Exact image profile requires certified native size 864x1536')
+        if parameters.get('seed', 0) != 0 or (options and options.get('output_format') != 'png'):
+            raise ValueError('Exact image profile uses the native default seed and PNG')
+        if not isinstance(references, (list, tuple)) or len(references) > 1:
+            raise ValueError('Exact image profile accepts at most one reference')
+        return options
     maximum = 0 if profile.execution_mode == 'manual' else (5 if uses_codex_adapter(parameters, profile_id) else 8)
     if not isinstance(references, (list, tuple)) or len(references) > maximum:
         raise ValueError('References are unsupported for this profile or exceed its limit')
