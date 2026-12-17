@@ -342,10 +342,10 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
         source, workspace = self._scope(scope)
         if state not in {"available", "busy", "attention"}:
             _fail("invalid_node_status")
-        if not isinstance(profiles, list) or len(profiles) > 3 or len(set(profiles)) != len(profiles):
+        if not isinstance(profiles, list) or len(profiles) > 4 or len(set(profiles)) != len(profiles):
             _fail("invalid_node_profiles")
         for profile in profiles:
-            if profile not in {"fake-image", "codex-image", "midjourney-manual"}:
+            if profile not in {"fake-image", "codex-image", "midjourney-manual", "alchemy-exact-image"}:
                 _fail("invalid_node_profiles")
         with self._transaction() as con:
             self._check_node_active(con, scope, node_id, executor_instance)
@@ -1156,7 +1156,7 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
         No current lease is needed: the immutable original execution identity
         authorizes reconciliation after expiry/restart. The start latch survives.
         """
-        from .schemas import TerminalFailureRequest
+        from .schemas import TerminalFailureRequest, terminal_failure_profile
         try:
             payload = TerminalFailureRequest.model_validate(payload).model_dump()
         except ValueError:
@@ -1165,7 +1165,7 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
             self._check_node_active(con, scope, node_id, executor_instance, required=True)
             task = self._scoped(con, 'tasks', task_id, scope)
             attempt = con.execute('SELECT * FROM attempts WHERE task_id=?', (task_id,)).fetchone()
-            if (self._profile(task).id != 'codex-image' or not attempt['start_grant_id']
+            if (self._profile(task).id != terminal_failure_profile(payload['evidence']) or not attempt['start_grant_id']
                     or payload['attempt_id'] != task['attempt_id']
                     or attempt['original_node'] != node_id or attempt['original_executor'] != executor_instance):
                 _fail('terminal_failure_binding_mismatch', 409)
@@ -1199,7 +1199,7 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
             self._check_node_active(con, scope, node_id, executor_instance, required=True)
             task = self._scoped(con, 'tasks', task_id, scope)
             attempt = con.execute('SELECT * FROM attempts WHERE task_id=?', (task_id,)).fetchone()
-            if (self._profile(task).id != 'codex-image' or not attempt['start_grant_id']
+            if (self._profile(task).id not in {'codex-image','alchemy-exact-image'} or not attempt['start_grant_id']
                     or payload['attempt_id'] != task['attempt_id']
                     or attempt['original_node'] != node_id or attempt['original_executor'] != executor_instance):
                 _fail('cancel_completion_binding_mismatch', 409)

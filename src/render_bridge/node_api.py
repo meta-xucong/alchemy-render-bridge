@@ -37,7 +37,7 @@ class ClaimIdentity(StrictRequest):
 
 
 class ProfileHealth(StrictRequest):
-    profile_id: Literal['fake-image', 'codex-image', 'midjourney-manual']
+    profile_id: Literal['fake-image', 'codex-image', 'midjourney-manual', 'alchemy-exact-image']
     profile_revision: Literal['1']
     report_revision: Annotated[StrictInt, Field(ge=1, le=2**63-1)]
     revalidation_generation: Annotated[StrictInt, Field(ge=0, le=2**63-1)] = 0
@@ -48,7 +48,7 @@ class ProfileHealth(StrictRequest):
 
 class HeartbeatRequest(StrictRequest):
     state: Literal['available', 'busy', 'attention']
-    profiles: Annotated[list[Literal['fake-image', 'codex-image', 'midjourney-manual']], Field(max_length=3)]
+    profiles: Annotated[list[Literal['fake-image', 'codex-image', 'midjourney-manual', 'alchemy-exact-image']], Field(max_length=4)]
     profile_health: Annotated[list[ProfileHealth], Field(max_length=3)] | None = None
 
 

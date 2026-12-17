@@ -33,9 +33,11 @@ class ExecutionProfile:
         return {
             'schema_version': '1',
             'quality': {'values': ['auto'], 'semantics': 'unspecified_only'},
-            'output_format': {'values': ['png', 'jpeg'], 'semantics': 'original_artifact_postcondition'},
+            'output_format': {'values': ['png'] if self.id == 'alchemy-exact-image' else ['png', 'jpeg'],
+                              'semantics': 'original_artifact_postcondition'},
             'input_fidelity': {'values': [], 'semantics': 'omitted_only'},
-            'references': {'max_count': 0 if self.execution_mode == 'manual' else 8,
+            'references': {'max_count': (0 if self.execution_mode == 'manual' else
+                                         1 if self.id == 'alchemy-exact-image' else 8),
                            'semantics': self.reference_semantics},
         }
 
@@ -48,7 +50,9 @@ class ExecutionProfile:
                 'image_options_contract': self.codex_image_options_contract()},
                 'default_contract': 'legacy_unmarked',
                 'adapter_opt_in': 'parameters.codex_adapter'} if self.id == 'codex-image' else {}),
-            'required_parameters': ['width', 'height'] if self.id == 'midjourney-manual' else [],
+            'required_parameters': ['width', 'height'] if self.id in {'midjourney-manual', 'alchemy-exact-image'} else [],
+            **({'native_sizes': ['864x1536'], 'max_reference_count': 1,
+                'executor_kind': 'openai_images_api'} if self.id == 'alchemy-exact-image' else {}),
             'dimension_semantics': ('original_dimensions_recorded'
                                     if self.id == 'codex-image' else 'exact_output_match'),
             'executor_control': self.executor_control,
@@ -78,6 +82,8 @@ _PROFILES = {
         'deterministic_fixture', 'accepted_not_applied', 'identity_bound_not_conditioning'),
     'codex-image': ExecutionProfile('codex-image', '1', 'automatic', 16_777_216, 40_000_000, 40_000,
         'text_instruction_only', 'text_instruction_only', 'local_image_input_unverified'),
+    'alchemy-exact-image': ExecutionProfile('alchemy-exact-image', '1', 'automatic',
+        16_777_216, 40_000_000, 40_000, 'provider_native_size', 'not_supported', 'zero_or_one_reference'),
     'midjourney-manual': ExecutionProfile('midjourney-manual', '1', 'manual', 16_777_216, 40_000_000, 40_000_000,
         'manual_user_selected', 'manual_user_selected', 'not_supported'),
 }

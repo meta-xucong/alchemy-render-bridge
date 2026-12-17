@@ -51,9 +51,28 @@ class TerminalFailureEvidence(StrictRequest):
         return self
 
 
+class ExactImageFailureEvidence(StrictRequest):
+    schema_version: Literal['1']
+    reason_code: Literal['exact_image_output_invalid']
+    width: Annotated[StrictInt, Field(ge=1, le=40_000_000)]
+    height: Annotated[StrictInt, Field(ge=1, le=40_000_000)]
+    mime_type: Literal['image/png', 'image/jpeg']
+
+    @model_validator(mode='after')
+    def mismatch_required(self):
+        if (self.width, self.height, self.mime_type) == (864, 1536, 'image/png'):
+            raise ValueError('Exact image failure must contain a mismatch')
+        return self
+
+
+def terminal_failure_profile(evidence: dict) -> str:
+    return ('alchemy-exact-image' if evidence['reason_code'] == 'exact_image_output_invalid'
+            else 'codex-image')
+
+
 class TerminalFailureRequest(StrictRequest):
     attempt_id: Key
-    evidence: TerminalFailureEvidence
+    evidence: TerminalFailureEvidence | ExactImageFailureEvidence
 
 
 class CancelCompletedRequest(StrictRequest):
@@ -105,7 +124,7 @@ class TaskCreate(StrictRequest):
     origin_key: OriginKey
     binding_id: OpaqueReference
     operation: Literal["image.generate"]
-    execution_profile_id: Literal["fake-image", "codex-image", "midjourney-manual"]
+    execution_profile_id: Literal["fake-image", "codex-image", "midjourney-manual", "alchemy-exact-image"]
     execution_profile_revision: Literal["1"]
     prompt: Annotated[StrictStr, Field(min_length=1, max_length=16_000)]
     parameters: ImageParameters
@@ -118,7 +137,7 @@ class TaskCreate(StrictRequest):
     @model_validator(mode="before")
     @classmethod
     def explicit_real_dimensions(cls, value):
-        if isinstance(value, dict) and value.get("execution_profile_id") == "midjourney-manual":
+        if isinstance(value, dict) and value.get("execution_profile_id") in {"midjourney-manual", "alchemy-exact-image"}:
             parameters = value.get("parameters")
             if not isinstance(parameters, dict) or not {"width", "height"} <= parameters.keys():
                 raise ValueError("Real profiles require explicit width and height")
@@ -172,7 +191,7 @@ class WithdrawalProof(StrictRequest):
 
 
 class AvailabilityProfile(StrictRequest):
-    profile_id: Literal['fake-image', 'codex-image', 'midjourney-manual']
+    profile_id: Literal['fake-image', 'codex-image', 'midjourney-manual', 'alchemy-exact-image']
     profile_revision: Literal['1']
     health: Literal['available', 'unavailable', 'unknown']
     capacity: Literal['idle', 'busy']

@@ -873,6 +873,70 @@ class SharedPoolAPITests(unittest.IsolatedAsyncioTestCase):
         memberships = await self.req("GET", "/bridge/source/v2/pools", token=source_token)
         self.assertEqual(memberships.json()["pools"][0]["membership"], "revoked")
 
+    async def test_exact_image_node_receipt_and_terminal_mismatch(self):
+        from render_bridge.executors.exact_image import ExactImageExecutor, PROFILE
+        import io
+        from PIL import Image
+
+        def png(dimensions):
+            output = io.BytesIO()
+            Image.new("RGB", dimensions).save(output, format="PNG")
+            return output.getvalue()
+
+        self.store.enabled_profiles = (*self.store.enabled_profiles, PROFILE)
+        pool = self.store.create_shared_pool("exclusive Alchemy exact")["pool_id"]
+        scope = SourceScope("exact-source", "exact-workspace")
+        token = self.store.create_shared_source_credential(scope.source_id, scope.workspace_id)["source_token"]
+        invite = self.store.create_shared_invite(pool, "workspace")
+        self.store.accept_shared_invite(scope, invite["invite_code"])
+        invite = self.store.create_shared_invite(pool, "node", profiles=[PROFILE])
+        enrolled = await self.client.post("/bridge/node/v2/enroll", json={
+            "invite_code": invite["invite_code"], "node_id": "exact-node",
+            "executor_instance": "exact-agent", "profiles": [PROFILE], "accept_shared_data": True})
+        self.assertEqual(enrolled.status_code, 200, enrolled.text)
+        node_token = enrolled.json()["node_token"]
+        beat = await self.req("POST", "/bridge/node/v2/heartbeat", token=node_token,
+            json={"state": "available", "profiles": [PROFILE], "profile_health": [{
+                "profile_id": PROFILE, "profile_revision": "1", "report_revision": 1,
+                "health": "available", "reason_code": "ready", "evidence_kind": "local_probe"}]})
+        self.assertEqual(beat.status_code, 200, beat.text)
+        caps = (await self.req("GET", "/bridge/v1/capabilities", token=token)).json()
+        profile = next(p for p in caps["routing_availability_v1"]["profiles"] if p["profile_id"] == PROFILE)
+        self.assertEqual(profile["health"], "available")
+        calls = []
+        def images(req):
+            params = json.loads(req.read())
+            calls.append(params["size"])
+            dimensions = (864, 1536) if len(calls) == 1 else (887, 1774)
+            return httpx.Response(200, json={"data": [{
+                "b64_json": base64.b64encode(png(dimensions)).decode()
+            }]})
+        client = PoolNodeHTTPClient("http://127.0.0.1", node_token, transport=SyncASGITransport(self.app))
+        self.addCleanup(client.close)
+        executor = ExactImageExecutor(self.root / "executor", "https://fixture.test/v1", "fixture-key",
+                                     transport=httpx.MockTransport(images))
+        agent = NodeAgent(client, self.root / "worker", registry=ExecutorRegistry(
+            {PROFILE: executor}, health_reporting_enabled=True))
+        agent._worker_running = True
+        for index in range(2):
+            payload = task_payload("exact-" + str(index), self.now, profile_id=PROFILE)
+            payload["parameters"] = {"width": 864, "height": 1536}
+            created = await self.req("POST", "/bridge/v1/tasks", token=token, json=payload)
+            self.assertIn(created.status_code, (200, 202), created.text)
+            task_id = created.json()["remote_task_id"]
+            self.assertEqual(client.next_task(), task_id)
+            outcome = agent.execute_task(task_id)
+            self.assertEqual(outcome["outcome"], "artifact_committed" if index == 0 else "terminal_failed")
+            result = (await self.req("GET", "/bridge/v1/tasks/" + task_id, token=token)).json()
+            if index == 0:
+                receipt = (await self.req("GET", "/bridge/v1/receipts/" + result["receipt_id"], token=token)).json()
+                self.assertEqual(receipt["execution_profile_id"], PROFILE)
+                self.assertEqual(receipt["dimensions"], {"width": 864, "height": 1536})
+            else:
+                self.assertEqual(result["state"], "failed")
+                self.assertFalse(result.get("receipt_id"))
+        self.assertEqual(calls, ["864x1536", "864x1536"])
+
     async def test_public_fleet_status_accepts_store_generator_and_redacts_identifiers(self):
         now = datetime.now(timezone.utc).isoformat()
         rows = [

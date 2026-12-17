@@ -273,7 +273,7 @@ class SharedPoolMixin:
         if type(ttl_seconds) is not int or not 60 <= ttl_seconds <= 86400:
             _fail("invalid_invite_ttl")
         profiles = list(profiles or ("fake-image",)) if kind == "node" else []
-        if kind == "node" and (not profiles or len(profiles) > 3
+        if kind == "node" and (not profiles or len(profiles) > 4
                 or len(set(profiles)) != len(profiles)
                 or any(p not in self.enabled_profiles for p in profiles)):
             _fail("invalid_node_profiles")
@@ -385,7 +385,7 @@ class SharedPoolMixin:
         if type(accept_shared_data) is not bool or not accept_shared_data:
             _fail("sharing_consent_required", 403)
         _text(node_id); _text(executor_instance)
-        if (not isinstance(profiles, list) or not profiles or len(profiles) > 3
+        if (not isinstance(profiles, list) or not profiles or len(profiles) > 4
                 or len(set(profiles)) != len(profiles)
                 or any(p not in self.enabled_profiles for p in profiles)):
             _fail("invalid_node_profiles")
@@ -448,9 +448,9 @@ class SharedPoolMixin:
         from .domain import _fail
         if state not in {"available", "busy", "attention"}:
             _fail("invalid_node_status")
-        if (not isinstance(profiles, list) or len(profiles) > 3
+        if (not isinstance(profiles, list) or len(profiles) > 4
                 or len(set(profiles)) != len(profiles)
-                or any(p not in {"fake-image", "codex-image", "midjourney-manual"} for p in profiles)):
+                or any(p not in {"fake-image", "codex-image", "midjourney-manual", "alchemy-exact-image"} for p in profiles)):
             _fail("invalid_node_profiles")
         pool_scope = self._pool_scope(identity.pool_id)
         source, workspace = self._scope(pool_scope)
@@ -1591,7 +1591,7 @@ class SharedPoolMixin:
 
     def confirm_shared_terminal_failure(self, identity, assignment_id, payload):
         from .domain import _fail, _canonical, _id
-        from .schemas import TerminalFailureRequest
+        from .schemas import TerminalFailureRequest, terminal_failure_profile
         try:
             payload = TerminalFailureRequest.model_validate(payload).model_dump()
         except ValueError:
@@ -1599,7 +1599,7 @@ class SharedPoolMixin:
         with self._transaction() as con:
             assignment, task, scope = self._assigned_task(con, identity, assignment_id)
             attempt = con.execute("SELECT * FROM attempts WHERE task_id=?", (task["id"],)).fetchone()
-            if (self._profile(task).id != "codex-image" or not attempt["start_grant_id"]
+            if (self._profile(task).id != terminal_failure_profile(payload["evidence"]) or not attempt["start_grant_id"]
                     or payload["attempt_id"] != task["attempt_id"]
                     or (attempt["original_node"], attempt["original_executor"]) !=
                        (identity.node_id, identity.executor_instance)):
@@ -1637,7 +1637,7 @@ class SharedPoolMixin:
         with self._transaction() as con:
             assignment, task, scope = self._assigned_task(con, identity, assignment_id)
             attempt = con.execute("SELECT * FROM attempts WHERE task_id=?", (task["id"],)).fetchone()
-            if (self._profile(task).id != "codex-image" or not attempt["start_grant_id"]
+            if (self._profile(task).id not in {"codex-image", "alchemy-exact-image"} or not attempt["start_grant_id"]
                     or payload["attempt_id"] != task["attempt_id"]
                     or (attempt["original_node"], attempt["original_executor"]) !=
                        (identity.node_id, identity.executor_instance)):
