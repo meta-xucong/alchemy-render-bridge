@@ -60,6 +60,9 @@ for line in sys.stdin:
   assert 'generatedimage(result)' in instructions
   assert 'express the aspect ratio and orientation in the prompt text' in instructions
   assert NATIVE_FIELDS in instructions
+  if not HAS_REFERENCE:
+   assert 'no images are attached' in instructions
+   assert 'omit both referenced_image_paths and num_last_images_to_include' in instructions
   assert 'image_url' in instructions and 'output_hint' in instructions
   assert 'do not read result.content' in instructions
   assert ('transparent_background=true' in p.get('developerInstructions','')) is INVOKE_TRANSPARENT
@@ -105,6 +108,8 @@ for line in sys.stdin:
             allowed = ('prompt, transparent_background, referenced_image_paths, and num_last_images_to_include'
                        if cli_version == 'codex-cli 0.163.0'
                        else 'prompt, referenced_image_paths, and num_last_images_to_include')
+            if not reference:
+                allowed = 'prompt and transparent_background' if cli_version == 'codex-cli 0.163.0' else 'prompt'
             script.write_text(script.read_text(encoding='utf-8').replace(
                 'NATIVE_FIELDS', repr('the only image tool arguments are ' + allowed + '.')), encoding='utf-8')
             reference_path = root / 'reference.png'
