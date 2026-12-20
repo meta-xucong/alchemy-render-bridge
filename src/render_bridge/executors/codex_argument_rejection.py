@@ -13,15 +13,20 @@ REASON = "codex_image_tool_arguments_rejected"
 _NATIVE_SIGNATURES = (set(CODEX_IMAGEGEN_FIELDS), {*CODEX_IMAGEGEN_FIELDS, "transparent_background"})
 _MAX_ROLLOUT_BYTES = 1024 * 1024
 _DIRECT_CALL = re.compile(
+    r'(?:[ \t]*// @exec: *\{ *"yield_time_ms" *: *[0-9]{1,6} *\}[ \t]*\r?\n)?'
     r"\s*(?:const|let)\s+(?P<result>[a-zA-Z_]\w*)\s*=\s*await\s+tools\.image_gen__imagegen\s*"
     r"\(\s*\{(?P<arguments>.*?)\}\s*\)\s*;?\s*generatedImage\(\s*(?P=result)\s*\)\s*;?\s*",
     re.DOTALL | re.ASCII,
 )
 _STRING = r"""(?:"(?:[^"\\\r\n]|\\.)*"|\'(?:[^'\\\r\n]|\\.)*\')"""
 _ARGUMENT = re.compile(
-    rf"\s*(?P<key>[a-zA-Z_]\w*|\"[a-zA-Z_]\w*\")\s*:\s*(?:{_STRING}|true|false|null|\d+"
+    rf"\s*(?P<key>[a-zA-Z_]\w*|\"[a-zA-Z_]\w*\")\s*:\s*(?P<value>{_STRING}|true|false|null|\d+"
     rf"|\[\s*(?:{_STRING}(?:\s*,\s*{_STRING})*)?\s*\])\s*(?:,|\Z)",
     re.ASCII,
+)
+_MISSING_HISTORY = re.compile(
+    r"Script error:\nrequested the last (?P<count>[1-9][0-9]{0,8}) conversation images, "
+    r"but only (?P<available>0|[1-9][0-9]{0,8}) were available"
 )
 _REJECTION = re.compile(
     r"Script error:\nunknown field `(?P<field>[a-zA-Z_]\w*)`, expected one of "
@@ -41,27 +46,35 @@ def _rejected_image_call(call: dict, response: dict) -> bool:
     # A single direct call with literal arguments precludes earlier calls or
     # user code that can manufacture the same error after an image dispatch.
     arguments = match["arguments"]
-    keys = set()
+    values = {}
     end = 0
     for argument in _ARGUMENT.finditer(arguments):
         key = argument["key"].strip('"')
-        if argument.start() != end or key in keys:
+        if argument.start() != end or key in values:
             return False
-        keys.add(key)
+        values[key] = argument["value"]
         end = argument.end()
-    if arguments[end:].strip() or "prompt" not in keys:
+    if arguments[end:].strip() or "prompt" not in values:
         return False
     result = response.get("output")
     if (not isinstance(result, list) or len(result) != 2
             or any(not isinstance(part, dict) or part.get("type") != "input_text" for part in result)
-            or result[0].get("text") != "Script failed\nWall time 0.0 seconds\nOutput:\n"):
+            or not isinstance(result[0].get("text"), str)
+            or not re.fullmatch(r"Script failed\nWall time [0-9]+(?:\.[0-9]+)? seconds\nOutput:\n",
+                                result[0]["text"])):
         return False
     error = result[1].get("text")
+    missing = _MISSING_HISTORY.fullmatch(error) if isinstance(error, str) else None
+    if missing:
+        # Only the host's argument validation response for this exact literal call
+        # proves the tool never dispatched. Assistant prose or empty output cannot.
+        return (values.get("num_last_images_to_include") == missing["count"]
+                and int(missing["available"]) < int(missing["count"]))
     rejected = _REJECTION.fullmatch(error) if isinstance(error, str) else None
     if not rejected:
         return False
     signature = set(re.findall(r"`(\w+)`", rejected["signature"]))
-    return signature in _NATIVE_SIGNATURES and rejected["field"] in keys - signature
+    return signature in _NATIVE_SIGNATURES and rejected["field"] in values.keys() - signature
 
 
 def _bound_rollout(home: Path, attempt: Path, thread: str, turn: str, image_activity):

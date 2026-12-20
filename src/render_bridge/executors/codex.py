@@ -920,9 +920,18 @@ class CodexExecutor:
         adapted = uses_codex_adapter(request.parameters, 'codex-image')
         native_options = codex_imagegen_arguments(request.parameters, probe['cli_version'])
         native_fields = codex_imagegen_fields(probe['cli_version'])
-        allowed_fields = ', '.join(native_fields[:-1]) + ', and ' + native_fields[-1]
+        reference_scope = ''
+        if not request.references:
+            native_fields = [key for key in native_fields if key not in
+                             ('referenced_image_paths', 'num_last_images_to_include')]
+            reference_scope = (
+                'No images are attached. Omit both referenced_image_paths and num_last_images_to_include. '
+                'Generate from the written scene alone. Related outputs and shared subjects describe '
+                'continuity, never an available file or previous image. ')
+        allowed_fields = (' and '.join(native_fields) if len(native_fields) <= 2
+                          else ', '.join(native_fields[:-1]) + ', and ' + native_fields[-1])
         instructions = ('Generate exactly one image. Call the image generation tool at most once. '
-            f'The only image tool arguments are {allowed_fields}. '
+            f'The only image tool arguments are {allowed_fields}. {reference_scope}'
             'Express the aspect ratio and orientation in the prompt text, for example a 2:3 portrait canvas. '
             'In functions.exec, use: const result = await tools.image_gen__imagegen({prompt: "your image description"}); '
             'generatedImage(result); Add supported optional arguments as needed. '

@@ -36,7 +36,8 @@ def failed_image_events():
     ]
 
 
-def rejected_argument_rollout(executor, request, home, *, extra_code="", result_call_id="call"):
+def rejected_argument_rollout(executor, request, home, *, extra_code="", result_call_id="call",
+                              history=None, available=0, reported=None, prefix=""):
     thread, turn = "thread-arguments", "turn-arguments"
     files = AttemptFiles(executor.root, request, "codex-cli")
     files.begin()
@@ -65,6 +66,17 @@ def rejected_argument_rollout(executor, request, home, *, extra_code="", result_
         ]}),
         ("event_msg", {"type": "task_complete", "turn_id": turn}),
     ]
+    if history is not None:
+        rows[3][1]["input"] = (
+            prefix + 'const result = await tools.image_gen__imagegen({prompt: "Independent scene", '
+            f'num_last_images_to_include: {history}' + '});' + extra_code + ' generatedImage(result);'
+        )
+        output = rows[4][1]["output"]
+        output[0]["text"] = "Script failed\nWall time 0.1 seconds\nOutput:\n"
+        output[1]["text"] = (
+            f"Script error:\nrequested the last {history if reported is None else reported} "
+            f"conversation images, but only {available} were available"
+        )
     (directory / f"rollout-fixture-{thread}.jsonl").write_text("".join(
         json.dumps({"type": kind, "payload": payload}) + "\n" for kind, payload in rows), encoding="utf-8")
 
@@ -145,12 +157,35 @@ class TerminalFailureTests(unittest.TestCase):
         self.assertFalse(resumed.journal.occupied_by_other('next'))
 
     def test_confirmed_image_tool_argument_rejection_closes_original_attempt_after_restart(self):
+        self._assert_rejected_recovery()
+
+    def test_unavailable_history_releases_only_the_proven_attempt_after_restart(self):
+        self._assert_rejected_recovery(history=1)
+
+    def test_rejection_requires_one_bound_call_and_matching_unavailable_count(self):
+        _, executor = self.configured()
+        for i, (options, valid) in enumerate([
+            (dict(history=3, available=1, prefix='// @exec: {"yield_time_ms": 120000}\n'), True),
+            (dict(history=1, available=1), False),
+            (dict(history=2, reported=1), False),
+            (dict(history=1, result_call_id="elsewhere"), False),
+            (dict(history=1, extra_code="throw Error();"), False),
+            (dict(history=1, prefix="await tools.image_gen__imagegen({});"), False),
+        ]):
+            with self.subTest(i=i):
+                req = ExecutionRequest(f"case-{i}", "attempt", "Scene", {"width": 32, "height": 32}, ())
+                home = self.root / f"home-{i}"
+                rejected_argument_rollout(executor, req, home, **options)
+                with patch.object(CodexExecutor, "_codex_home", return_value=home):
+                    self.assertEqual(executor.recover_terminal_failure(req) is not None, valid)
+
+    def _assert_rejected_recovery(self, **options):
         agent, executor = self.configured()
         task = self.create("codex-image")
         home = self.root / "codex-home"
 
         def old_executor(request):
-            rejected_argument_rollout(executor, request, home)
+            rejected_argument_rollout(executor, request, home, **options)
             return ExecutionResult("needs_attention", "codex_single_image_event_required")
 
         with patch.object(executor, "preflight", return_value=None), patch.object(executor, "execute", side_effect=old_executor):
