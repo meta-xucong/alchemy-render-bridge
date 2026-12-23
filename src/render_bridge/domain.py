@@ -832,8 +832,7 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
                                             (source, workspace)).fetchone()
                 if active_member is None:
                     _fail("pool_membership_required", 403)
-                if not self._shared_pool_has_healthy_node(
-                        con, scope, payload["execution_profile_id"], self.clock()):
+                if not self._shared_pool_can_admit_task(con, scope, payload, self.clock()):
                     _fail("node_unavailable", 503)
             elif self.dispatch_mode == "node_pull":
                 node = con.execute("""SELECT h.* FROM node_heartbeats h
