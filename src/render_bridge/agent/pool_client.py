@@ -109,6 +109,20 @@ class PoolNodeHTTPClient(HttpNodeClient):
                 f"/inputs/{self.key(input_id)}/content")
         return self.request("GET", path, headers={"X-Bridge-Claim": claim_id}).content
 
+    def stream_input(self, task_id, input_id, claim_id, offset, etag):
+        path = (f"/assignments/{self.key(self._assignment(task_id))}/tasks/{self.key(task_id)}"
+                f"/inputs/{self.key(input_id)}/content")
+        headers = {"X-Bridge-Claim": claim_id, "Accept-Encoding": "identity"}
+        if offset:
+            headers.update({"Range": f"bytes={offset}-", "If-Range": etag})
+        return self.http.stream("GET", self.prefix + path, headers=headers)
+
+    def input_progress(self, task_id, input_id, claim_id, received):
+        path = (f"/assignments/{self.key(self._assignment(task_id))}/tasks/{self.key(task_id)}"
+                f"/inputs/{self.key(input_id)}/progress")
+        return self.request("POST", path, timeout=5,
+                            json={"claim_id": claim_id, "received": received}).json()
+
     def create_upload(self, task_id, claim_id, payload):
         assignment_id = self._assignment(task_id)
         result = self.request("POST", f"/assignments/{self.key(assignment_id)}"

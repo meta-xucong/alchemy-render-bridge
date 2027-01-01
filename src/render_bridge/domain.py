@@ -947,7 +947,9 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
                     "import_original" if state == "awaiting_user" else
                     "execution_requires_reconciliation")
             detail = {"code": code, "message": ATTENTION_MESSAGES[code]}
+        preparation = self._preparation_view(con, row) if state == "queued" else None
         return {
+            **({"preparation": preparation} if preparation is not None else {}),
             "remote_task_id": row["id"], "origin_key": row["origin_key"],
             "task_digest": row["digest"], "state": state,
             "action_required": ("import_original" if state == "awaiting_user" and self._profile(row).execution_mode == "manual" else None),
@@ -972,7 +974,7 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
                 _fail("not_found", 404)
             return self._task_view(con, row)
 
-    def withdraw_before_start(self, scope, task_id, payload, *, guard=None):
+    def withdraw_before_start(self, scope, task_id, payload, *, guard=None, require_stalled=False):
         """Permanent proof-bearing fence, serialized with both kinds of start grant."""
         _object(payload, ('schema_version', 'withdrawal_key', 'origin_key', 'attempt_id', 'task_digest'))
         if payload['schema_version'] != '1':
@@ -1001,6 +1003,10 @@ class BridgeStore(SharedPoolMixin, OperationsMixin, AvailabilityMixin):
                     or con.execute('SELECT 1 FROM receipts WHERE task_id=?', (task_id,)).fetchone()
                     or con.execute('SELECT 1 FROM uploads WHERE task_id=?', (task_id,)).fetchone()):
                 _fail('withdrawal_not_safe', 409)
+            if require_stalled:
+                progress = self._preparation_view(con, task)
+                if not progress or not progress["stalled"]:
+                    _fail("preparation_active", 409)
             if guard is not None:
                 guard(con, task)
             proof = {'schema_version': '1', 'status': 'withdrawn_before_start',

@@ -55,6 +55,13 @@ def _registered_files(journal, record, *, include_manual_exports=False):
         if path != attempt / f'input-{index:02d}.original':
             raise ValueError('Unexpected registered reference path')
         files.append(path)
+    # Before start the full execution request may not yet exist. Only
+    # registered, bounded input indices are eligible after terminal proof.
+    for key in record.get("downloads", {}):
+        if not re.fullmatch("[0-7]", key):
+            raise ValueError("Invalid input index")
+        for suffix in ("original", "part"):
+            files.append(_owned_file(root, attempt / f"input-{int(key):02d}.{suffix}"))
     original = _owned_file(root, executor / 'artifact.original')
     manifest = _owned_file(root, executor / 'artifact.json')
     if manifest.exists():
@@ -93,7 +100,7 @@ def _maintain_agent(agent, *, retention_seconds, batch_size, clock, shared_pool)
     result = {'outcome': 'maintenance_complete', 'checked': 0, 'reclaimed': 0, 'skipped': 0}
     with InstanceLock(journal.root / 'agent.lock'):
         with journal.connection() as con:
-            states = ("'complete','prepared','manual_prepared','awaiting_user','terminal_failed','canceled','expired'"
+            states = ("'complete','preparing','prepared','manual_prepared','awaiting_user','terminal_failed','canceled','expired'"
                       if shared_pool else "'complete'")
             rows = con.execute(f"""SELECT record FROM attempts
                 WHERE state IN ({states})
@@ -113,11 +120,11 @@ def _maintain_agent(agent, *, retention_seconds, batch_size, clock, shared_pool)
                     acknowledged_delivery = (record.get('state') == 'complete'
                         and task.get('receipt_id') == record.get('receipt_id') and record.get('receipt_id')
                         and task.get('delivery_ack') in ('accepted', 'rejected'))
-                    terminal_no_delivery = (record.get('state') in {'prepared','manual_prepared','awaiting_user',
+                    terminal_no_delivery = (record.get('state') in {'preparing','prepared','manual_prepared','awaiting_user',
                         'terminal_failed','canceled','expired'}
                         and task.get('state') in {'failed','canceled','expired'})
                     released_before_start = (task.get('assignment_state') == 'released'
-                        and record.get('state') in {'prepared','manual_prepared'}
+                        and record.get('state') in {'preparing','prepared','manual_prepared'}
                         and not record.get('start_grant_id'))
                     if not (acknowledged_delivery or terminal_no_delivery or released_before_start):
                         raise ValueError('Acknowledgement or terminal/released attempt required')
@@ -148,7 +155,7 @@ def _maintain_agent(agent, *, retention_seconds, batch_size, clock, shared_pool)
                 if shared_pool:
                     for key in ('request', 'manual_details', 'claim_id', 'claim_expires_at',
                                 'start_grant_id', 'artifact', 'artifact_provenance',
-                                'terminal_failure', 'cleanup_files'):
+                                  'terminal_failure', 'cleanup_files', 'downloads'):
                         record.pop(key, None)
                 journal.save(record)
                 result['reclaimed'] += 1

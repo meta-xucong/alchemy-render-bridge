@@ -311,7 +311,9 @@ def create_app(
     @app.post(f"{_API_PREFIX}/tasks/{{task_id}}/withdraw-before-start")
     async def withdraw(task_id: str, request: Request, scope: SourceScope = Depends(source_scope)):
         data = await _json_request(request, WithdrawalRequest, 4096)
-        return await call_store(store.withdraw_before_start, scope, task_id, data)
+        require_stalled = data.pop("require_stalled", False)
+        return await call_store(store.withdraw_before_start, scope, task_id, data,
+                                require_stalled=require_stalled)
 
     @app.get(f"{_API_PREFIX}/tasks/{{task_id}}/withdraw-before-start/{{withdrawal_key}}")
     async def withdrawal(task_id: str, withdrawal_key: str, scope: SourceScope = Depends(source_scope)):

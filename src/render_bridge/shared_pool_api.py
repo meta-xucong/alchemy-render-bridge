@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hmac
+import hashlib
 import inspect
 import os
 import re
@@ -34,6 +35,10 @@ def _release_revision() -> str:
 
 class PoolCreate(StrictRequest):
     name: Annotated[StrictStr, Field(min_length=1, max_length=80)]
+
+
+class InputProgress(ClaimIdentity):
+    received: Annotated[int, Field(strict=True, ge=1)]
 
 
 class InviteCreate(StrictRequest):
@@ -435,6 +440,13 @@ def install_shared_pool_routes(app, store, control_token, call_store, *, max_jso
         data = await _json_request(request, CancelCompletedRequest, max_json_bytes)
         return await call_store(store.confirm_shared_cancelled_completion, identity, assignment_id, data)
 
+    @app.post(node_prefix + "/assignments/{assignment_id}/tasks/{task_id}/inputs/{input_id}/progress")
+    async def input_progress(assignment_id: str, task_id: str, input_id: str,
+                             request: Request, identity: SharedNodeIdentity = Depends(node)):
+        data = await _json_request(request, InputProgress, 1024)
+        return await call_store(store.report_input_progress, identity, assignment_id, task_id,
+                                input_id, data["claim_id"], data["received"])
+
     @app.get(node_prefix + "/assignments/{assignment_id}/tasks/{task_id}/inputs/{input_id}/content")
     async def input_content(assignment_id: str, task_id: str, input_id: str,
                            request: Request, identity: SharedNodeIdentity = Depends(node)):
@@ -443,7 +455,19 @@ def install_shared_pool_routes(app, store, control_token, call_store, *, max_jso
             raise _APIError("invalid_request", 400)
         content, mime = await call_store(store.assigned_input_content, identity,
                                          assignment_id, task_id, input_id, claims[0])
-        return Response(content, media_type=mime)
+        # Authorize the current claim and input pin on every resumed request.
+        # A strong validator binds partial bytes to this immutable input.
+        etag = '"' + hashlib.sha256(content).hexdigest() + '"'
+        headers = {"ETag": etag, "Accept-Ranges": "bytes", "Cache-Control": "private, no-store"}
+        requested = request.headers.get("range")
+        if requested and request.headers.get("if-range", etag) == etag:
+            match = re.fullmatch(r"bytes=([0-9]{1,9})-", requested)
+            if not match or int(match[1]) >= len(content):
+                return Response(status_code=416, headers={"Content-Range": f"bytes */{len(content)}"})
+            offset = int(match[1])
+            headers["Content-Range"] = f"bytes {offset}-{len(content)-1}/{len(content)}"
+            return Response(content[offset:], status_code=206, headers=headers, media_type=mime)
+        return Response(content, headers=headers, media_type=mime)
 
     @app.post(node_prefix + "/assignments/{assignment_id}/tasks/{task_id}/uploads")
     async def create_upload(assignment_id: str, task_id: str, request: Request,
