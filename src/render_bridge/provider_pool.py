@@ -62,6 +62,9 @@ def automatic_node_id(identity):
 
 
 class ProviderPoolStore(BridgeStore):
+    # The provider pool owns a distinct reservation deadline and handoff.
+    resumable_preparation = False
+
     def __init__(self, database: Path, objects: Path, *, confirmation_seconds=1.5, edit_node=None, **kwargs):
         self.edit_node = edit_node
         if not 0 < confirmation_seconds <= 2:

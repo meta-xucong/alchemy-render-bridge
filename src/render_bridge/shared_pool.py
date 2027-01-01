@@ -19,6 +19,9 @@ SLOT_HOLDING_STATES = ("assigned", "claimed", "running", "execution_unknown")
 SLOT_HOLDING_SQL = "'assigned','claimed','running','execution_unknown'"
 POOL_AUDIT_CAPACITY = 10_000
 REWARD_CLAIM_TTL_SECONDS = 600
+PREPARATION_IDLE_SECONDS = 120
+# Allow a source poll to fence a stalled offer before the node slot can rotate.
+PREPARATION_LEASE_SECONDS = PREPARATION_IDLE_SECONDS + 30
 
 
 @dataclass(frozen=True)
@@ -29,8 +32,13 @@ class SharedNodeIdentity:
 
 
 class SharedPoolMixin:
+    resumable_preparation = True
+
     def _init_shared_pool(self, con):
         con.executescript("""
+            CREATE TABLE IF NOT EXISTS shared_preparations (
+                task_id TEXT PRIMARY KEY, advanced REAL NOT NULL, offsets TEXT NOT NULL,
+                execution_lease INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS shared_schema_version (
                 version INTEGER PRIMARY KEY, applied REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS shared_pools (
@@ -640,6 +648,8 @@ class SharedPoolMixin:
                             (assignment_state, now, reason, row["assignment_id"]))
                 if claim is not None:
                     con.execute("DELETE FROM claims WHERE task_id=?", (row["task_id"],))
+                if is_terminal or row["cancel_requested"]:
+                    con.execute("DELETE FROM shared_preparations WHERE task_id=?", (row["task_id"],))
                 self._pool_event(con, row["pool_id"], "assignment_released", source=row["source"],
                                  workspace=row["workspace"], node_id=row["node_id"],
                                  task_id=row["task_id"], assignment_id=row["assignment_id"], reason=reason)
@@ -1073,6 +1083,56 @@ class SharedPoolMixin:
                 totals[key] += result[key]
         return totals
 
+    def _preparation_enabled(self, task):
+        return (self.shared_pool_enabled and self.resumable_preparation
+                and self._profile(task).execution_mode == "automatic")
+
+    def _preparation_view(self, con, task):
+        if (task["state"] != "queued" or task["cancel_requested"]
+                or not self._preparation_enabled(task)
+                or not con.execute("SELECT 1 FROM shared_task_pools WHERE task_id=?",
+                                   (task["id"],)).fetchone()):
+            return None
+        progress = con.execute("SELECT * FROM shared_preparations WHERE task_id=?",
+                               (task["id"],)).fetchone()
+        # Old pending assignments have no counters. Heartbeats, GETs, duplicate
+        # claims and reassignments are never evidence of new bytes.
+        advanced = progress["advanced"] if progress else task["created"]
+        idle = max(0, int(self.clock() - advanced))
+        return {"idle_seconds": idle, "stalled": idle >= PREPARATION_IDLE_SECONDS,
+                "received_bytes": sum(json.loads(progress["offsets"]).values()) if progress else 0}
+
+    def report_input_progress(self, identity, assignment_id, task_id, input_id, claim_id, received):
+        from .domain import _fail, _integer
+        with self._transaction() as con:
+            assignment, task, _ = self._assigned_task(
+                con, identity, assignment_id, task_id=task_id, allow_finished=False)
+            claim = self._shared_claim(con, identity, assignment, task, claim_id)
+            if (assignment["state"] != "claimed" or task["state"] != "queued"
+                    or task["cancel_requested"] or claim["mode"] != "execute"
+                    or not self._preparation_enabled(task)):
+                _fail("task_not_executable", 409)
+            pinned = con.execute("SELECT i.size FROM inputs i JOIN input_pins p ON p.input_id=i.id "
+                                 "WHERE p.task_id=? AND i.id=?", (task_id, input_id)).fetchone()
+            if not pinned:
+                _fail("not_found", 404)
+            _integer(received, 1, pinned["size"])
+            progress = con.execute("SELECT * FROM shared_preparations WHERE task_id=?",
+                                   (task_id,)).fetchone()
+            if not progress:
+                _fail("stale_claim", 409)
+            offsets = json.loads(progress["offsets"])
+            if received > offsets.get(input_id, 0):
+                now = self.clock()
+                offsets[input_id] = received
+                expires = now + min(PREPARATION_LEASE_SECONDS, progress["execution_lease"])
+                con.execute("UPDATE shared_preparations SET advanced=?,offsets=? WHERE task_id=?",
+                            (now, json.dumps(offsets), task_id))
+                con.execute("UPDATE claims SET expires=? WHERE id=?", (expires, claim_id))
+                con.execute("UPDATE shared_assignments SET lease_expires=? WHERE assignment_id=?",
+                            (expires, assignment_id))
+            return {"received_bytes": offsets[input_id]}
+
     def next_shared_assignment(self, identity):
         from .domain import _fail, _id
         now = self.clock()
@@ -1085,7 +1145,16 @@ class SharedPoolMixin:
             current = con.execute(f"SELECT * FROM shared_assignments WHERE pool_id=? AND node_id=? AND executor=? AND state IN ({SLOT_HOLDING_SQL}) ORDER BY assigned LIMIT 1",
                                   (identity.pool_id, identity.node_id, identity.executor_instance)).fetchone()
             if current is not None:
-                return self._shared_assignment_view(current) if current["state"] == "assigned" else {"assignment": None}
+                if current["state"] == "assigned":
+                    return self._shared_assignment_view(current)
+                if current["state"] == "claimed" and self.resumable_preparation:
+                    task = con.execute("SELECT t.* FROM tasks t JOIN attempts a ON a.task_id=t.id "
+                                       "WHERE t.id=? AND t.state='queued' AND t.cancel_requested=0 "
+                                       "AND a.start_grant_id IS NULL AND a.started IS NULL",
+                                       (current["task_id"],)).fetchone()
+                    if task and self._preparation_enabled(task):
+                        return self._shared_assignment_view(current)
+                return {"assignment": None}
 
             workspace_rows = con.execute("SELECT DISTINCT t.source,t.workspace FROM tasks t "
                 "JOIN attempts at ON at.task_id=t.id "
@@ -1317,10 +1386,29 @@ class SharedPoolMixin:
             if old and old["expires"] > now:
                 if (old["node"], old["executor"], old["mode"]) != (identity.node_id, identity.executor_instance, mode):
                     _fail("claim_busy", 409)
+                if mode == "execute" and self._preparation_enabled(task):
+                    # A pre-upgrade owner may already hold an hour-long claim.
+                    # Adopt it once, without issuing another claim or advancing
+                    # the task clock on duplicate polls.
+                    adopted = con.execute("INSERT OR IGNORE INTO shared_preparations VALUES(?,?,?,?)",
+                                          (task["id"], row["assigned"], "{}", lease_seconds))
+                    if adopted.rowcount:
+                        expires = min(old["expires"], now + PREPARATION_LEASE_SECONDS)
+                        con.execute("UPDATE claims SET expires=? WHERE id=?", (expires, old["id"]))
+                        con.execute("UPDATE shared_assignments SET lease_expires=? WHERE assignment_id=?",
+                                    (expires, assignment_id))
+                        old = con.execute("SELECT * FROM claims WHERE id=?", (old["id"],)).fetchone()
                 return self._claim_view(old, task["attempt_id"])
             epoch = old["epoch"] + 1 if old else 1
             claim_id = _id("claim")
             expires = now + lease_seconds
+            if mode == "execute" and self._preparation_enabled(task):
+                # Only the first claim starts the preparation clock. Preserve
+                # byte high-water marks when the lease or the process changes.
+                con.execute("INSERT INTO shared_preparations VALUES(?,?,?,?) "
+                            "ON CONFLICT(task_id) DO UPDATE SET execution_lease=excluded.execution_lease",
+                            (task["id"], now, "{}", lease_seconds))
+                expires = min(expires, now + PREPARATION_LEASE_SECONDS)
             con.execute("INSERT OR REPLACE INTO claims VALUES(?,?,?,?,?,?,?)",
                         (task["id"], claim_id, epoch, identity.node_id,
                          identity.executor_instance, mode, expires))
@@ -1334,7 +1422,7 @@ class SharedPoolMixin:
         pass
 
     def start_shared_execution(self, identity, assignment_id, claim_id):
-        from .domain import _fail, _id
+        from .domain import _fail, _id, _utc
         with self._transaction() as con:
             row, task, scope = self._assigned_task(con, identity, assignment_id, allow_finished=False)
             if self._profile(task).execution_mode != "automatic":
@@ -1367,12 +1455,20 @@ class SharedPoolMixin:
                         (grant, identity.node_id, identity.executor_instance, now, attempt["id"]))
             con.execute("DELETE FROM task_attention WHERE task_id=?", (task["id"],))
             con.execute("UPDATE tasks SET state='running' WHERE id=?", (task["id"],))
+            preparation = con.execute("SELECT execution_lease FROM shared_preparations WHERE task_id=?",
+                                      (task["id"],)).fetchone()
+            expires = claim["expires"]
+            if preparation:
+                expires = now + preparation["execution_lease"]
+                con.execute("UPDATE claims SET expires=? WHERE id=?", (expires, claim_id))
+                con.execute("DELETE FROM shared_preparations WHERE task_id=?", (task["id"],))
             con.execute("UPDATE shared_assignments SET state='running',started=?,lease_expires=? WHERE assignment_id=?",
-                        (now, claim["expires"], assignment_id))
+                        (now, expires, assignment_id))
             self._record_node_execution_start(con, attempt["id"], identity,
                                               self._profile(task).id, "running")
             self._audit(con, scope, "start_granted", task_id=task["id"], attempt_id=attempt["id"])
-            return {"start_grant_id": grant, "attempt_id": attempt["id"], "may_execute": True}
+            return {"start_grant_id": grant, "attempt_id": attempt["id"], "may_execute": True,
+                    **({"expires_at": _utc(expires)} if preparation else {})}
 
     def manual_ready_shared(self, identity, assignment_id, claim_id):
         from .domain import _fail, _id
@@ -1662,6 +1758,7 @@ class SharedPoolMixin:
             return confirmation
 
     def _release_shared_task(self, con, task_id, terminal_state):
+        con.execute("DELETE FROM shared_preparations WHERE task_id=?", (task_id,))
         row = con.execute("SELECT * FROM shared_assignments WHERE task_id=? AND state IN (" + ACTIVE_ASSIGNMENT_SQL + ")",
                           (task_id,)).fetchone()
         if row is None:

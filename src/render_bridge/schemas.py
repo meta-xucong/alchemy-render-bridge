@@ -172,6 +172,7 @@ class ReceiptAck(StrictRequest):
 
 
 class WithdrawalRequest(StrictRequest):
+    require_stalled: Annotated[bool, Field(strict=True)] = False
     schema_version: Literal['1']
     withdrawal_key: OriginKey
     origin_key: OriginKey

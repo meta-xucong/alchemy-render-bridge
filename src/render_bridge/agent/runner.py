@@ -198,18 +198,38 @@ class NodeAgent:
         claim = self.client.claim(task_id, 'execute')
         if claim['attempt_id'] != attempt_id:
             raise ValueError('Claim does not match task attempt')
+        previous = record
         record = {'task_id': task_id, 'attempt_id': attempt_id,
                   'claim_id': claim['claim_id'], 'claim_expires_at': claim.get('expires_at'),
                   'state': 'prepared'}
+        resumable = (isinstance(task.get("preparation"), dict)
+                     and profile.execution_mode == "automatic" and hasattr(self.client, "stream_input"))
+        if resumable:
+            if previous and previous.get("task_digest", task["task_digest"]) != task["task_digest"]:
+                raise ValueError("Task digest changed during preparation")
+            record.update(state="preparing", task_digest=task["task_digest"],
+                          downloads=(previous or {}).get("downloads", {}))
+            self.journal.save(record)
         work = self.journal.root / 'attempts' / task_id / attempt_id
         work.mkdir(parents=True, exist_ok=True)
         references = []
         for index, reference in enumerate(task['request']['references']):
-            content = self.client.input_content(task_id, reference['input_ref'], claim['claim_id'])
-            if len(content) > MAX_INPUT_BYTES:
-                raise ValueError('Input reference exceeds size limit')
             path = work / f'input-{index:02d}.original'
-            self._save_bytes(path, content)
+            if resumable:
+                from .preparation import download_input
+                try:
+                    download_input(self.client, self.journal, record, index, reference["input_ref"], path)
+                except Exception as exc:
+                    # Only the exception class is safe. The polling loop backs
+                    # off and may reacquire this same unstarted assignment.
+                    record.update(input_index=index, input_error=type(exc).__name__)
+                    self.journal.save(record)
+                    raise
+            else:
+                content = self.client.input_content(task_id, reference['input_ref'], claim['claim_id'])
+                if len(content) > MAX_INPUT_BYTES:
+                    raise ValueError('Input reference exceeds size limit')
+                self._save_bytes(path, content)
             references.append({**reference, 'path': str(path)})
         request = ExecutionRequest(task_id, attempt_id, task['request']['prompt'],
                                    task['request']['parameters'], tuple(references))
@@ -241,7 +261,8 @@ class NodeAgent:
         try:
             grant = self.client.start(task_id, claim['claim_id'])
         except NodeHTTPError as exc:
-            if exc.code in ('physical_slot_busy', 'task_not_executable', 'task_expired', 'claim_expired'):
+            if (exc.code in ('physical_slot_busy', 'task_not_executable', 'task_expired', 'claim_expired')
+                    or (resumable and exc.code in ('assignment_expired', 'stale_claim'))):
                 record['state'] = 'prepared'
                 self.journal.save(record)
                 return {'outcome': exc.code, 'task_id': task_id}
@@ -253,12 +274,15 @@ class NodeAgent:
         if grant.get('may_execute') is not True or grant.get('attempt_id') != attempt_id:
             self._unknown(record)
             return {'outcome': 'execution_unknown', 'task_id': task_id}
+        if resumable and grant.get("expires_at"):
+            record["claim_expires_at"] = grant["expires_at"]
         if profile_id == 'codex-image':
             if (not isinstance(grant.get('start_grant_id'), str)
                     or not grant['start_grant_id']):
                 self._unknown(record)
                 return {'outcome': 'execution_unknown', 'task_id': task_id}
             record['start_grant_id'] = grant['start_grant_id']
+        if profile_id == 'codex-image' or resumable:
             self.journal.save(record)
         try:
             result = executor.execute(request)

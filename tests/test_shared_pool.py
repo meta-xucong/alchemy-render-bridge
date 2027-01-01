@@ -527,6 +527,170 @@ class SharedPoolStoreTests(unittest.TestCase):
         self.assertEqual(len(received), len(set(received)))
         self.assertEqual(set(received), set(task_ids))
 
+    def _preparing(self, count=3):
+        scope, _source_token = self.add_workspace(1)
+        identity, node_token = self.add_node(1)
+        payload = task_payload("three-input-revision", self.now)
+        for index in range(count):
+            data = fixture_png(32 + index, 32)
+            item = self.store.create_input(scope, dict(input_key=f"fixture-{index}",
+                mime_type="image/png", size=len(data)))
+            self.store.put_input_content(scope, item["input_id"], data)
+            payload["references"].append(dict(input_ref=item["input_id"], role="reference"))
+        task = self.store.create_task(scope, payload)
+        app = create_app(store=self.store, source_tokens={}, shared_pool_enabled=True,
+                         control_token="operator-test", store_concurrency=16)
+        client = PoolNodeHTTPClient("http://127.0.0.1", node_token, transport=SyncASGITransport(app))
+        self.addCleanup(client.close)
+        tid = task["remote_task_id"]
+        self.assertEqual(client.next_task(), tid)
+        return scope, identity, client, tid, task
+
+    def test_preparing_claim_is_reoffered_to_owner_and_start_restores_execution_lease(self):
+        scope, identity, client, tid, task = self._preparing()
+        first = client.claim(tid)
+        self.assertEqual(client.next_task(), tid)
+        self.assertEqual(client.claim(tid)["claim_id"], first["claim_id"])
+        self.now += 83
+        self.assertFalse(self.store.get_task(scope, tid)["preparation"]["stalled"])
+        self.assertTrue(client.start(tid, first["claim_id"])["may_execute"])
+        self.assertIsNone(client.next_task())
+        self.now += 3550
+        self.assertEqual(self.store.get_task(scope, tid)["state"], "running")
+        self.assertNotIn("preparation", self.store.get_task(scope, tid))
+
+    def test_preparing_missing_first_input_restarts_download_on_same_assignment(self):
+        scope, identity, client, tid, task = self._preparing()
+        registry = ExecutorRegistry({"fake-image": FakeExecutor(self.root / "executor")})
+        agent = NodeAgent(client, self.root / "agent", registry=registry)
+        original = client.http._transport.handle_request
+        starts, gets = [], []
+
+        def interrupt(request):
+            if request.url.path.endswith("/start"):
+                starts.append(request.url.path)
+            if request.url.path.endswith("/content") and request.method == "GET":
+                gets.append(request.headers.get("range"))
+                if len(gets) in (1, 2):
+                    response = original(request)
+
+                    def cut():
+                        yield response.content[:20]
+                        raise httpx.ReadError("interrupted")
+
+                    return httpx.Response(
+                        response.status_code, headers=response.headers, content=cut(), request=request)
+            return original(request)
+
+        with patch.object(client.http._transport, "handle_request", interrupt):
+            with self.assertRaises(httpx.ReadError):
+                agent.execute_task(tid)
+            self.assertEqual(agent.journal.get(tid)["state"], "preparing")
+            self.assertEqual(starts, [])
+            self.assertEqual(client.next_task(), tid)
+            restarted = NodeAgent(client, self.root / "agent", registry=registry)
+            # Each transfer breaks before its first periodic progress report.
+            self.now += 65
+            with self.assertRaises(httpx.ReadError):
+                restarted.execute_task(tid)
+            self.now += 65
+            progress = self.store.get_task(scope, tid)["preparation"]
+            self.assertGreaterEqual(progress["received_bytes"], 20)
+            self.assertFalse(progress["stalled"])
+            self.assertEqual(client.next_task(), tid)
+            self.assertEqual(restarted.execute_task(tid)["outcome"], "artifact_committed")
+        self.assertEqual(gets, [None, "bytes=20-", "bytes=40-", None, None])
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(self.store.get_task(scope, tid)["state"], "artifacts_ready")
+
+    def test_preparing_progress_not_heartbeat_or_repeated_offset_renews_lease(self):
+        scope, identity, client, tid, task = self._preparing()
+        claim = client.claim(tid)["claim_id"]
+        ref = task["request"]["references"][0]["input_ref"]
+        for offset in (15, 30, 45):
+            self.now += 95
+            client.input_progress(tid, ref, claim, offset)
+            self.assertFalse(self.store.get_task(scope, tid)["preparation"]["stalled"])
+        self.now += 115
+        client.input_progress(tid, ref, claim, 30)
+        self.store.report_shared_heartbeat(identity, "available", ["fake-image"])
+        client.claim(tid)
+        self.now += 6
+        self.assertTrue(self.store.get_task(scope, tid)["preparation"]["stalled"])
+        self.now += 31
+        self.assertEqual(client.next_task(), tid)
+        self.assertNotEqual(client.claim(tid)["claim_id"], claim)
+        self.assertTrue(self.store.get_task(scope, tid)["preparation"]["stalled"])
+        from render_bridge.agent.client import NodeHTTPError
+        with self.assertRaises(NodeHTTPError) as old:
+            client.start(tid, claim)
+        self.assertEqual(old.exception.code, "stale_claim")
+
+    def test_preparing_atomic_withdraw_rechecks_progress_and_fences_late_start(self):
+        scope, identity, client, tid, task = self._preparing()
+        claim = client.claim(tid)["claim_id"]
+        ref = task["request"]["references"][0]["input_ref"]
+        proof = dict(schema_version="1", withdrawal_key="withdraw-1", origin_key=task["origin_key"],
+                     attempt_id=task["attempt_id"], task_digest=task["task_digest"])
+        self.now += 121
+        self.assertTrue(self.store.get_task(scope, tid)["preparation"]["stalled"])
+        client.input_progress(tid, ref, claim, 10)
+        with self.assertRaises(DomainError) as busy:
+            self.store.withdraw_before_start(scope, tid, proof, require_stalled=True)
+        self.assertEqual(busy.exception.code, "preparation_active")
+        self.now += 121
+        withdrawn = self.store.withdraw_before_start(scope, tid, proof, require_stalled=True)
+        self.assertEqual(withdrawn["status"], "withdrawn_before_start")
+        self.assertEqual(self.store.withdraw_before_start(scope, tid, proof, require_stalled=True), withdrawn)
+        from render_bridge.agent.client import NodeHTTPError
+        with self.assertRaises(NodeHTTPError):
+            client.start(tid, claim)
+        self.assertIsNone(client.next_task())
+        self.assertEqual(self.store.get_task(scope, tid)["state"], "canceled")
+
+    def test_preparing_upgrade_adopts_existing_unstarted_lease_without_renewal_by_poll(self):
+        scope, identity, client, tid, task = self._preparing()
+        with patch.object(self.store, "resumable_preparation", False):
+            before = client.claim(tid)
+        self.now += 35
+        self.assertEqual(client.next_task(), tid)
+        adopted = client.claim(tid)
+        self.assertEqual(adopted["claim_id"], before["claim_id"])
+        self.assertEqual(self.store.get_task(scope, tid)["preparation"]["idle_seconds"], 35)
+        self.assertLess(adopted["expires_at"], before["expires_at"])
+        client.input_progress(tid, task["request"]["references"][0]["input_ref"], adopted["claim_id"], 10)
+        self.now += 100
+        self.assertFalse(self.store.get_task(scope, tid)["preparation"]["stalled"])
+        grant = client.start(tid, adopted["claim_id"])
+        self.assertGreater(grant["expires_at"], before["expires_at"])
+
+    def test_preparing_partial_files_survive_until_terminal_retention(self):
+        from render_bridge.agent.maintenance import maintain_shared_pool_agent
+        scope, identity, client, tid, task = self._preparing()
+        agent = NodeAgent(client, self.root / "agent", registry=ExecutorRegistry({"fake-image": FakeExecutor(
+            self.root / "executor")}))
+        claim = client.claim(tid)["claim_id"]
+        folder = self.root / "agent" / "attempts" / tid / task["attempt_id"]
+        folder.mkdir(parents=True)
+        part = folder / "input-00.part"
+        part.write_bytes(b"partial")
+        agent.journal.save(dict(task_id=tid, attempt_id=task["attempt_id"], state="preparing",
+                                claim_id=claim, downloads={"0": {"size": 100}}))
+        def sweep():
+            return maintain_shared_pool_agent(agent, retention_seconds=1, batch_size=10,
+                                              clock=lambda: self.now)
+        sweep()
+        self.now += 10
+        sweep()
+        self.assertTrue(part.exists())
+        self.store.cancel_task(scope, tid)
+        sweep()
+        self.assertTrue(part.exists())
+        self.now += 2
+        self.assertEqual(sweep()["reclaimed"], 1)
+        self.assertFalse(part.exists())
+        self.assertNotIn("downloads", agent.journal.get(tid))
+
     def test_withdrawal_releases_assignment_and_redacts_node_task_view(self):
         scope, _token = self.add_workspace(1)
         identity, _ = self.add_node(1)
